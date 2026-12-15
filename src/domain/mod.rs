@@ -4,5 +4,6 @@ pub mod envelope;
 pub mod fingerprint;
 pub mod models;
 pub mod otlp;
+pub mod routes;
 pub mod scrubber;
 pub mod sourcemap;

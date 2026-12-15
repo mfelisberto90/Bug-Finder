@@ -265,6 +265,48 @@ CREATE TABLE IF NOT EXISTS hourly_stats (
     PRIMARY KEY (project_id, bucket_hour, category)
 );
 
+-- Route inventory + hourly per-route metrics (Imob ON integration)
+CREATE TABLE IF NOT EXISTS route_inventory (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    zone TEXT NOT NULL DEFAULT '',
+    no_test BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (project_id, method, path)
+);
+CREATE INDEX IF NOT EXISTS idx_route_inventory_org ON route_inventory(organization_id, project_id);
+
+CREATE TABLE IF NOT EXISTS route_metrics_hourly (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    hour_ts BIGINT NOT NULL,
+    count BIGINT NOT NULL DEFAULT 0,
+    c2xx BIGINT NOT NULL DEFAULT 0,
+    c4xx BIGINT NOT NULL DEFAULT 0,
+    c5xx BIGINT NOT NULL DEFAULT 0,
+    dropped BIGINT NOT NULL DEFAULT 0,
+    b0 BIGINT NOT NULL DEFAULT 0,
+    b1 BIGINT NOT NULL DEFAULT 0,
+    b2 BIGINT NOT NULL DEFAULT 0,
+    b3 BIGINT NOT NULL DEFAULT 0,
+    b4 BIGINT NOT NULL DEFAULT 0,
+    b5 BIGINT NOT NULL DEFAULT 0,
+    b6 BIGINT NOT NULL DEFAULT 0,
+    b7 BIGINT NOT NULL DEFAULT 0,
+    b8 BIGINT NOT NULL DEFAULT 0,
+    b9 BIGINT NOT NULL DEFAULT 0,
+    b10 BIGINT NOT NULL DEFAULT 0,
+    b11 BIGINT NOT NULL DEFAULT 0,
+    last_seen_ms BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, method, path, hour_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_hour ON route_metrics_hourly(hour_ts);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_org ON route_metrics_hourly(organization_id, project_id, hour_ts);
+
 CREATE TABLE IF NOT EXISTS uptime_monitors (
     id BIGSERIAL PRIMARY KEY,
     organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -548,6 +590,8 @@ DECLARE
         'log_resources',
         'transaction_events',
         'hourly_stats',
+        'route_inventory',
+        'route_metrics_hourly',
         'uptime_monitors',
         'uptime_checks',
         'alert_rules',

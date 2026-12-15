@@ -384,6 +384,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024 + 4096));
 
+    let route_inventory_route = Router::new()
+        .route(
+            "/api/0/projects/:org/:proj/routes/",
+            put(api_v0::put_route_inventory),
+        )
+        .layer(DefaultBodyLimit::max(
+            crate::domain::routes::MAX_INVENTORY_BODY_BYTES,
+        ));
+
+    let route_metrics_route = Router::new()
+        .route(
+            "/api/0/projects/:org/:proj/route-metrics/",
+            post(api_v0::post_route_metrics),
+        )
+        .layer(DefaultBodyLimit::max(
+            crate::domain::routes::MAX_METRICS_BODY_BYTES,
+        ));
+
     let client_self_error_route = Router::new()
         .route(
             "/api/0/organizations/:org/self-check/client-error/",
@@ -557,6 +575,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api_v0::stream_logs_sse),
         )
         .route(
+            "/api/0/organizations/:org/routes/",
+            get(api_v0::list_route_stats),
+        )
+        .route(
             "/api/0/organizations/:org/transactions/",
             get(api_v0::list_transactions),
         )
@@ -637,6 +659,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(ingest_routes)
         .merge(shield_route)
         .merge(sourcemap_route)
+        .merge(route_inventory_route)
+        .merge(route_metrics_route)
         .merge(client_self_error_route)
         .merge(api_routes)
         .fallback(any(serve_spa))
