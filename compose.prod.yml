@@ -1,0 +1,43 @@
+# Production compose reconciled from /opt/bugfinder/compose.prod.yml.
+# Site-specific values are placeholders: set them in the shell or in an
+# untracked env file (docker compose --env-file) before `docker compose up`.
+services:
+  imob-bugfinder:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    image: imob-bugfinder:prod-v1
+    container_name: imob-bugfinder
+    user: "1001:1001"
+    restart: unless-stopped
+    environment:
+      BUGFINDER_ENV: "production"
+      BUGFINDER_BIND: "0.0.0.0:8080"
+      BUGFINDER_DATA_DIR: "/data"
+      BUGFINDER_ALLOWED_HOSTS: "${BUGFINDER_ALLOWED_HOSTS:?set the public host name(s)}"
+      BUGFINDER_TRUSTED_PROXIES: "${BUGFINDER_TRUSTED_PROXIES:?set the reverse proxy IP/CIDR}"
+      BUGFINDER_PUBLIC_URL: "${BUGFINDER_PUBLIC_URL:?set the public https URL}"
+      BUGFINDER_FORCE_SECURE_COOKIES: "1"
+      BUGFINDER_MAX_DB_MB: "512"
+      BUGFINDER_RETENTION_DAYS: "30"
+    volumes:
+      # Persistent state (SQLite DB and the generated .app_key). Keep this path.
+      - ${BUGFINDER_DATA_HOST_DIR:-/opt/bugfinder/data}:/data
+    networks:
+      - edge_net
+    mem_limit: 48m
+    memswap_limit: 48m
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  edge_net:
+    external: true
+    # Name of the existing external Docker network the reverse proxy shares.
+    name: ${BUGFINDER_EDGE_NETWORK:?set the external docker network name}
