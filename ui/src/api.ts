@@ -271,6 +271,24 @@ export interface TransactionSummary {
   last_seen: string;
 }
 
+export interface RouteStat {
+  method: string;
+  path: string;
+  zone: string;
+  no_test: boolean;
+  count: number;
+  c2xx: number;
+  c4xx: number;
+  c5xx: number;
+  error_rate_5xx: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  p95_over: boolean;
+  open_issues: number;
+  last_issue_id: string | null;
+  last_seen_ms: number | null;
+}
+
 export interface ReleaseHealth {
   version: string;
   first_seen: string;
