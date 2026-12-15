@@ -6104,6 +6104,19 @@ async fn route_metrics_dedupe_window_bounds_concurrency_and_issue_hardening_test
         1,
         "no row for routes outside the inventory"
     );
+    // N4: "* UNMATCHED (...)" culprits show up as open_issues on the UNMATCHED row
+    let (st, _, b) = send_json(
+        &router,
+        "POST",
+        &format!("/api/{project_id}/store/"),
+        &[("x-sentry-auth", &sentry_auth)],
+        json!({"level": "error", "message": "no route", "culprit": "* UNMATCHED (http_status::502)"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    state.batch_writer.flush_now().await;
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(route_by(&list, "*", "UNMATCHED")["open_issues"], 1);
 
     let enc = "GET%20/api/v2/deals/:id%20(";
     let (st, _, issues) = send_json(

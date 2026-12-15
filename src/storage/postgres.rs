@@ -2064,9 +2064,10 @@ impl StorageBackend for PostgresStorage {
         let org_id = ctx.organization_id;
         let mut tx = self.begin_tenant(org_id).await?;
         let pid: Option<i64> =
-            // FOR UPDATE serialises concurrent replacements of the same project inventory.
+            // FOR NO KEY UPDATE serialises concurrent replacements of the same project inventory
+            // without blocking FK key-share locks taken by metric ingestion.
             sqlx::query_scalar(
-                "SELECT id FROM projects WHERE organization_id = $1 AND slug = $2 FOR UPDATE",
+                "SELECT id FROM projects WHERE organization_id = $1 AND slug = $2 FOR NO KEY UPDATE",
             )
                 .bind(org_id)
                 .bind(project_slug)
@@ -2316,7 +2317,7 @@ impl StorageBackend for PostgresStorage {
                 FROM issues
                 WHERE project_id = $1 AND status = 'unresolved' AND position(' (' in culprit) > 0
              ) x
-             WHERE k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = $1)
+             WHERE (k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = $1) OR k = '* UNMATCHED')
              GROUP BY k",
         )
         .bind(pid)

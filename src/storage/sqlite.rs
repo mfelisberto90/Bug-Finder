@@ -2482,7 +2482,7 @@ impl StorageBackend for SqliteStorage {
                             FROM issues
                             WHERE project_id = ?1 AND status = 'unresolved' AND instr(culprit, ' (') > 0
                          )
-                         WHERE k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = ?1)
+                         WHERE (k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = ?1) OR k = '* UNMATCHED')
                          GROUP BY k",
                     )
                     .map_err(map_sqlite_err)?;

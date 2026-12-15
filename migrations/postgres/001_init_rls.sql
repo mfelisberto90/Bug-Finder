@@ -255,6 +255,7 @@ CREATE TABLE IF NOT EXISTS transaction_events (
     spans_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     timestamp_ms BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_pg_tx_org_ts ON transaction_events(organization_id, timestamp_ms DESC);
 
 CREATE TABLE IF NOT EXISTS hourly_stats (
     organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,

@@ -1461,6 +1461,10 @@ pub async fn stream_logs_sse(
 // Performance, Traces, Release Health & Source Maps
 // ----------------------------------------------------------------------------
 
+/// One summary at a time: each one can use ~13 MB of SQLite sort/window memory, and the
+/// production container has 48 MB.
+static TRANSACTIONS_SUMMARY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 pub async fn list_transactions(
     State(state): State<Arc<AppState>>,
     Path(org): Path<String>,
@@ -1478,6 +1482,7 @@ pub async fn list_transactions(
     }
     let since = parse_stats_period_ms(query.get("statsPeriod").map(String::as_str))
         .unwrap_or_else(|| now_ms() - 86_400_000);
+    let _permit = TRANSACTIONS_SUMMARY_GATE.acquire().await;
     match state.storage.list_transactions(&ctx, since).await {
         Ok(list) => json_response_maybe_gzip(&headers, &list),
         Err(e) => (

@@ -381,6 +381,7 @@ pub fn build_route_stats(raw: RouteRawData) -> Vec<RouteStatDto> {
         .metrics
         .get(&(UNMATCHED_METHOD.to_string(), UNMATCHED_PATH.to_string()))
         .is_some_and(|a| a.count > 0)
+        || raw.issues.contains_key("* UNMATCHED")
     {
         out.push(mk(UNMATCHED_METHOD, UNMATCHED_PATH, "", false, &raw));
     }
