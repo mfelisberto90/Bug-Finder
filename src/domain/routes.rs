@@ -14,6 +14,12 @@ pub const MAX_METRICS_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_METRIC_INT: i64 = 10_000_000;
 pub const MAX_WINDOW_MS: i64 = 3_600_000;
 pub const HOUR_MS: i64 = 3_600_000;
+/// Oldest accepted `window_start_ms` relative to now.
+pub const MAX_WINDOW_AGE_MS: i64 = 2 * HOUR_MS;
+/// Furthest accepted `window_end_ms` relative to now (clock skew allowance).
+pub const MAX_WINDOW_FUTURE_MS: i64 = 5 * 60_000;
+/// Identical bodies for the same window are ignored for this long.
+pub const DEDUPE_TTL_MS: i64 = 24 * HOUR_MS;
 pub const UNMATCHED_METHOD: &str = "*";
 pub const UNMATCHED_PATH: &str = "UNMATCHED";
 pub const BUCKET_COUNT: usize = 12;
@@ -171,8 +177,11 @@ pub fn validate_metrics(
     if body.window_start_ms < 0 || !(1..=MAX_WINDOW_MS).contains(&span) {
         return Err("window_end_ms - window_start_ms must be within 1..=3600000".into());
     }
-    if body.window_start_ms > now_ms + 86_400_000 {
-        return Err("window_start_ms is too far in the future".into());
+    if body.window_start_ms < now_ms - MAX_WINDOW_AGE_MS {
+        return Err("window_start_ms is older than 2 hours".into());
+    }
+    if body.window_end_ms > now_ms + MAX_WINDOW_FUTURE_MS {
+        return Err("window_end_ms is more than 5 minutes in the future".into());
     }
     if body.routes.len() > MAX_METRIC_ROUTES {
         return Err(format!("at most {MAX_METRIC_ROUTES} routes allowed"));
@@ -274,6 +283,14 @@ pub struct RouteInventoryRow {
     pub no_test: bool,
 }
 
+/// Outcome of a metrics POST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteIngestOutcome {
+    pub accepted: usize,
+    pub unmatched: usize,
+    pub duplicate: bool,
+}
+
 /// Raw data a storage backend returns for the GET endpoint.
 #[derive(Debug, Clone, Default)]
 pub struct RouteRawData {
@@ -295,6 +312,7 @@ pub struct RouteStatDto {
     pub error_rate_5xx: f64,
     pub p50_ms: Option<i64>,
     pub p95_ms: Option<i64>,
+    pub p50_over: bool,
     pub p95_over: bool,
     pub open_issues: i64,
     pub last_issue_id: Option<String>,
@@ -347,6 +365,7 @@ pub fn build_route_stats(raw: RouteRawData) -> Vec<RouteStatDto> {
             error_rate_5xx: rate,
             p50_ms: p50.map(|i| BUCKET_UPPER_MS[i]),
             p95_ms: p95.map(|i| BUCKET_UPPER_MS[i]),
+            p50_over: p50 == Some(BUCKET_COUNT - 1),
             p95_over: p95 == Some(BUCKET_COUNT - 1),
             open_issues: issue.map(|i| i.open_issues).unwrap_or(0),
             last_issue_id: issue.map(|i| i.last_issue_id.to_string()),
@@ -469,6 +488,14 @@ mod tests {
         let mut bad_window = ok(vec![1; 12], 12);
         bad_window.window_end_ms = bad_window.window_start_ms;
         assert!(validate_metrics(bad_window, now).is_err());
+        let mut too_old = ok(vec![1; 12], 12);
+        too_old.window_start_ms = now - MAX_WINDOW_AGE_MS - 1;
+        too_old.window_end_ms = too_old.window_start_ms + 60_000;
+        assert!(validate_metrics(too_old, now).is_err());
+        let mut future = ok(vec![1; 12], 12);
+        future.window_start_ms = now + MAX_WINDOW_FUTURE_MS;
+        future.window_end_ms = future.window_start_ms + 60_000;
+        assert!(validate_metrics(future, now).is_err());
         let (hour, _) = validate_metrics(ok(vec![1; 12], 12), now).unwrap();
         assert_eq!(hour % HOUR_MS, 0);
     }

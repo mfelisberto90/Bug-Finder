@@ -6,7 +6,9 @@ use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::envelope::{CheckInItem, SessionUpdate};
 use crate::domain::fingerprint::ComputedIssueMetadata;
 use crate::domain::models::*;
-use crate::domain::routes::{RouteInventoryRowIn, RouteMetricRow, RouteRawData};
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::security::crypto::{open_secret_with_keyring, seal_secret_v2};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -111,6 +113,9 @@ pub struct TransactionAggRow {
 
 /// Maximum number of distinct transaction names returned by `list_transactions`.
 pub const MAX_TRANSACTION_NAMES: i64 = 500;
+/// `list_transactions` summarises a sample: the most recent 50 000 transactions of the
+/// organisation inside the window. This bounds sort and window memory on small hosts.
+pub const MAX_TRANSACTION_SAMPLE: i64 = 50_000;
 
 pub fn transaction_summaries_from_agg(rows: Vec<TransactionAggRow>) -> Vec<TransactionSummaryDto> {
     let r1 = |v: f64| {
@@ -286,6 +291,8 @@ pub struct LoginUserRecord {
 
 #[derive(Debug, Clone)]
 pub struct IssueQueryParams {
+    /// Exact prefix match on `culprit` (no wildcards), e.g. `"GET /a/:id ("`.
+    pub culprit_prefix: Option<String>,
     pub status: Option<String>,
     pub level: Option<String>,
     pub environment: Option<String>,
@@ -671,15 +678,18 @@ pub trait StorageBackend: Send + Sync {
         project_slug: &str,
         rows: &[RouteInventoryRowIn],
     ) -> Result<Option<(usize, usize)>, String>;
-    /// Sum a 60 s summary into the hourly table. Returns `(accepted, unmatched)`.
+    /// Sum a 60 s summary into the hourly table. An identical body (same window and
+    /// SHA-256) seen in the last 24 h is reported as `duplicate` and not summed again.
+    #[allow(clippy::too_many_arguments)]
     async fn ingest_route_metrics(
         &self,
         ctx: &TenantCtx,
         project_slug: &str,
-        hour_ts_ms: i64,
+        window_start_ms: i64,
         window_end_ms: i64,
+        body_sha256: &str,
         rows: Vec<RouteMetricRow>,
-    ) -> Result<Option<(usize, usize)>, String>;
+    ) -> Result<Option<RouteIngestOutcome>, String>;
     async fn route_stats_raw(
         &self,
         ctx: &TenantCtx,

@@ -915,7 +915,13 @@ fn parse_issue_query(q: &HashMap<String, String>) -> IssueQueryParams {
         .unwrap_or(0)
         .clamp(0, 100_000);
 
+    let culprit_prefix = q
+        .get("culprit_prefix")
+        .map(|s| s.chars().take(300).collect::<String>())
+        .filter(|s| !s.is_empty());
+
     IssueQueryParams {
+        culprit_prefix,
         status,
         level,
         environment,
@@ -1494,10 +1500,12 @@ fn project_not_found() -> Response {
         .into_response()
 }
 
+/// Log the storage error server-side and return a generic 500 (no internals in the body).
 fn internal_error(e: String) -> Response {
+    eprintln!("route API storage error: {e}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": e })),
+        Json(json!({ "error": "Internal server error" })),
     )
         .into_response()
 }
@@ -1576,19 +1584,26 @@ pub async fn post_route_metrics(
         Ok(v) => v,
         Err(e) => return bad_request(&format!("Invalid JSON body: {e}")),
     };
+    let window_start = parsed.window_start_ms;
     let window_end = parsed.window_end_ms;
-    let (hour_ts, rows) = match crate::domain::routes::validate_metrics(parsed, now_ms()) {
+    let body_sha = sha256_hex(&body);
+    let (_hour_ts, rows) = match crate::domain::routes::validate_metrics(parsed, now_ms()) {
         Ok(v) => v,
         Err(e) => return bad_request(&e),
     };
     match state
         .storage
-        .ingest_route_metrics(&ctx, &proj, hour_ts, window_end, rows)
+        .ingest_route_metrics(&ctx, &proj, window_start, window_end, &body_sha, rows)
         .await
     {
-        Ok(Some((accepted, unmatched))) => (
+        Ok(Some(o)) if o.duplicate => (
             StatusCode::ACCEPTED,
-            Json(json!({ "accepted": accepted, "unmatched": unmatched })),
+            Json(json!({ "accepted": 0, "unmatched": 0, "duplicate": true })),
+        )
+            .into_response(),
+        Ok(Some(o)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": o.accepted, "unmatched": o.unmatched })),
         )
             .into_response(),
         Ok(None) => project_not_found(),

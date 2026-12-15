@@ -1,7 +1,9 @@
 use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::fingerprint::{extract_issue_metadata, should_reopen_on_regression};
 use crate::domain::models::*;
-use crate::domain::routes::{RouteInventoryRowIn, RouteMetricRow, RouteRawData};
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::runtime::trim_heap;
 use crate::security::auth::{
     compute_audit_entry_hash, compute_lockout_seconds, AuditEntryHashInput,
@@ -1803,6 +1805,13 @@ impl StorageBackend for SqliteStorage {
                 sql.push_str(&format!(" AND i.project_id = ?{idx}"));
                 count_sql.push_str(&format!(" AND i.project_id = ?{idx}"));
             }
+            if let Some(ref cp) = p.culprit_prefix {
+                bind_vals.push(cp.clone().into());
+                let idx = bind_vals.len();
+                let clause = format!(" AND substr(i.culprit, 1, length(?{idx})) = ?{idx}");
+                sql.push_str(&clause);
+                count_sql.push_str(&clause);
+            }
             if let Some(since) = p.since_ms {
                 bind_vals.push(since.into());
                 let idx = bind_vals.len();
@@ -2114,22 +2123,33 @@ impl StorageBackend for SqliteStorage {
     ) -> Result<Vec<TransactionSummaryDto>, String> {
         let org_id = ctx.organization_id;
         self.read(move |conn| {
-            let mut agg = conn
-                .prepare_cached(
-                    "SELECT name, MAX(op), COUNT(*),
-                            SUM(CASE WHEN status NOT IN ('ok', '') THEN 1 ELSE 0 END),
-                            AVG(MIN(MAX(duration_ms, 0.0), 86400000.0)),
-                            MAX(timestamp_ms)
+            // Bounded input: the newest MAX_TRANSACTION_SAMPLE rows of the window (index
+            // idx_tx_org_ts), so memory does not grow with the window size.
+            const SAMPLE: &str = "SELECT name, op, status, duration_ms, timestamp_ms
                      FROM transaction_events
                      WHERE organization_id = ?1 AND timestamp_ms >= ?2
+                     ORDER BY timestamp_ms DESC LIMIT ?3";
+            let mut agg = conn
+                .prepare_cached(&format!(
+                    "WITH s AS ({SAMPLE})
+                     SELECT name, MAX(op), COUNT(*),
+                            SUM(CASE WHEN status NOT IN ('ok', 'cancelled', 'unknown', '') THEN 1 ELSE 0 END),
+                            AVG(MIN(MAX(duration_ms, 0.0), 86400000.0)),
+                            MAX(timestamp_ms)
+                     FROM s
                      GROUP BY name
                      ORDER BY COUNT(*) DESC, name ASC
-                     LIMIT ?3",
-                )
+                     LIMIT ?4"
+                ))
                 .map_err(map_sqlite_err)?;
             let mut rows_out: Vec<TransactionAggRow> = Vec::new();
             let mut rows = agg
-                .query(params![org_id, since_ms, MAX_TRANSACTION_NAMES])
+                .query(params![
+                    org_id,
+                    since_ms,
+                    MAX_TRANSACTION_SAMPLE,
+                    MAX_TRANSACTION_NAMES
+                ])
                 .map_err(map_sqlite_err)?;
             while let Some(r) = rows.next().map_err(map_sqlite_err)? {
                 rows_out.push(TransactionAggRow {
@@ -2148,28 +2168,35 @@ impl StorageBackend for SqliteStorage {
             if rows_out.is_empty() {
                 return Ok(Vec::new());
             }
-            // Percentiles by rank, computed in SQL (p50 = sorted[n/2], p95 = sorted[min(floor(n*0.95), n-1)])
+            // Percentiles by rank, only for the top names:
+            // p50 = sorted[n/2], p95 = sorted[min(floor(n*0.95), n-1)].
             let mut pct = conn
-                .prepare_cached(
-                    "WITH r AS (
-                        SELECT name,
-                               MIN(MAX(duration_ms, 0.0), 86400000.0) AS d,
-                               ROW_NUMBER() OVER (PARTITION BY name ORDER BY duration_ms) AS rn,
-                               COUNT(*) OVER (PARTITION BY name) AS n
-                        FROM transaction_events
-                        WHERE organization_id = ?1 AND timestamp_ms >= ?2
+                .prepare_cached(&format!(
+                    "WITH s AS ({SAMPLE}),
+                     top AS (SELECT name FROM s GROUP BY name ORDER BY COUNT(*) DESC, name ASC LIMIT ?4),
+                     r AS (
+                        SELECT s.name AS name,
+                               MIN(MAX(s.duration_ms, 0.0), 86400000.0) AS d,
+                               ROW_NUMBER() OVER (PARTITION BY s.name ORDER BY s.duration_ms) AS rn,
+                               COUNT(*) OVER (PARTITION BY s.name) AS n
+                        FROM s JOIN top ON top.name = s.name
                      )
                      SELECT name,
                             MAX(CASE WHEN rn = n / 2 + 1 THEN d END),
                             MAX(CASE WHEN rn = MIN((n * 95) / 100, n - 1) + 1 THEN d END)
                      FROM r
                      WHERE rn = n / 2 + 1 OR rn = MIN((n * 95) / 100, n - 1) + 1
-                     GROUP BY name",
-                )
+                     GROUP BY name"
+                ))
                 .map_err(map_sqlite_err)?;
             let mut map: HashMap<String, (f64, f64)> = HashMap::new();
             let mut prows = pct
-                .query(params![org_id, since_ms])
+                .query(params![
+                    org_id,
+                    since_ms,
+                    MAX_TRANSACTION_SAMPLE,
+                    MAX_TRANSACTION_NAMES
+                ])
                 .map_err(map_sqlite_err)?;
             while let Some(r) = prows.next().map_err(map_sqlite_err)? {
                 let name: String = r.get(0).map_err(map_sqlite_err)?;
@@ -2198,7 +2225,11 @@ impl StorageBackend for SqliteStorage {
         let pslug = project_slug.to_string();
         let rows = rows.to_vec();
         self.write(move |conn| {
-            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            // BEGIN IMMEDIATE takes the write lock up front; together with the single writer
+            // connection (a Mutex) concurrent replacements are strictly serialised, never merged.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
             let pid: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM projects WHERE organization_id = ?1 AND slug = ?2",
@@ -2263,14 +2294,20 @@ impl StorageBackend for SqliteStorage {
         &self,
         ctx: &TenantCtx,
         project_slug: &str,
-        hour_ts_ms: i64,
+        window_start_ms: i64,
         window_end_ms: i64,
+        body_sha256: &str,
         rows: Vec<RouteMetricRow>,
-    ) -> Result<Option<(usize, usize)>, String> {
+    ) -> Result<Option<RouteIngestOutcome>, String> {
         let org_id = ctx.organization_id;
         let pslug = project_slug.to_string();
+        let sha = body_sha256.to_string();
+        let hour_ts_ms =
+            window_start_ms - window_start_ms.rem_euclid(crate::domain::routes::HOUR_MS);
         self.write(move |conn| {
-            let tx = conn.transaction().map_err(map_sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
             let pid: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM projects WHERE organization_id = ?1 AND slug = ?2",
@@ -2282,6 +2319,21 @@ impl StorageBackend for SqliteStorage {
             let Some(pid) = pid else {
                 return Ok(None);
             };
+            let fresh = tx
+                .execute(
+                    "INSERT OR IGNORE INTO route_metrics_dedupe
+                        (organization_id, project_id, window_start_ms, window_end_ms, body_sha256, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![org_id, pid, window_start_ms, window_end_ms, sha, now_ms()],
+                )
+                .map_err(map_sqlite_err)?;
+            if fresh == 0 {
+                return Ok(Some(RouteIngestOutcome {
+                    accepted: 0,
+                    unmatched: 0,
+                    duplicate: true,
+                }));
+            }
             let mut inventory: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             {
@@ -2338,7 +2390,11 @@ impl StorageBackend for SqliteStorage {
                 }
             }
             tx.commit().map_err(map_sqlite_err)?;
-            Ok(Some((accepted, unmatched)))
+            Ok(Some(RouteIngestOutcome {
+                accepted,
+                unmatched,
+                duplicate: false,
+            }))
         })
         .await
     }
@@ -2389,7 +2445,7 @@ impl StorageBackend for SqliteStorage {
                                 SUM(b6), SUM(b7), SUM(b8), SUM(b9), SUM(b10), SUM(b11),
                                 MAX(last_seen_ms)
                          FROM route_metrics_hourly
-                         WHERE project_id = ?1 AND hour_ts + 3600000 > ?2
+                         WHERE project_id = ?1 AND hour_ts > ?2 - 3600000
                          GROUP BY method, path",
                     )
                     .map_err(map_sqlite_err)?;
@@ -2416,13 +2472,18 @@ impl StorageBackend for SqliteStorage {
                 }
             }
             {
-                // Unresolved issues whose culprit is "<METHOD> <path> (...)"; paths never contain spaces.
+                // Unresolved issues whose culprit is "<METHOD> <path> (...)", restricted to keys
+                // present in the project's inventory (paths never contain spaces). The newest
+                // issue per route wins `last_issue_id` (SQLite bare column bound to MAX()).
                 let mut st = conn
                     .prepare_cached(
-                        "SELECT substr(culprit, 1, instr(culprit, ' (') - 1), COUNT(*), MAX(id)
-                         FROM issues
-                         WHERE project_id = ?1 AND status = 'unresolved' AND instr(culprit, ' (') > 0
-                         GROUP BY 1",
+                        "SELECT k, COUNT(*), id, MAX(last_seen) FROM (
+                            SELECT substr(culprit, 1, instr(culprit, ' (') - 1) AS k, id, last_seen
+                            FROM issues
+                            WHERE project_id = ?1 AND status = 'unresolved' AND instr(culprit, ' (') > 0
+                         )
+                         WHERE k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = ?1)
+                         GROUP BY k",
                     )
                     .map_err(map_sqlite_err)?;
                 let mut q = st.query(params![pid]).map_err(map_sqlite_err)?;
@@ -3953,6 +4014,11 @@ impl StorageBackend for SqliteStorage {
             tx.execute(
                 "DELETE FROM route_metrics_hourly WHERE hour_ts < ?1",
                 params![cutoff_ms],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM route_metrics_dedupe WHERE created_at < ?1",
+                params![now - crate::domain::routes::DEDUPE_TTL_MS],
             )
             .map_err(map_sqlite_err)?;
             let _ = tx.execute(

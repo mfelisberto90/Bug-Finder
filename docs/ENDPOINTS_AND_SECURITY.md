@@ -46,3 +46,5 @@ Verify `v2` webhooks by checking that `|now - timestamp| <= 300`, that `X-BugFin
 | `GET` | `/api/0/organizations/:org/routes/?project=<slug>&statsPeriod=24h\|7d\|30d` | `event:read` | Every inventory route (including zero traffic) with counts, 5xx rate, bucket-based p50/p95 and open issues whose culprit starts with `<METHOD> <path> (`. |
 
 Latency buckets are fixed: upper bounds `10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, +inf` ms. Percentiles report the upper bound of the bucket that holds the rank (`+inf` is reported as `30000` with `"p95_over": true`). Hourly rows follow `BUGFINDER_RETENTION_DAYS`.
+
+Metrics POST rules: `window_start_ms >= now - 2h` and `window_end_ms <= now + 5min`, otherwise `400`. A byte-identical body for the same window is accepted once and answered with `202 {"accepted":0,"unmatched":0,"duplicate":true}` (24 h replay guard); different bodies for the same window are summed. `GET /transactions/` summarises the newest 50 000 transactions of the window and at most 500 names. The `GET /routes/` period is resolved to whole UTC hours. Issues accept `culprit_prefix` (exact prefix, scoped by `project`).

@@ -1,7 +1,9 @@
 use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::fingerprint::{extract_issue_metadata, should_reopen_on_regression};
 use crate::domain::models::*;
-use crate::domain::routes::{RouteInventoryRowIn, RouteMetricRow, RouteRawData};
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::security::auth::{
     compute_audit_entry_hash, compute_lockout_seconds, sha256_hex, AuditEntryHashInput,
 };
@@ -1669,6 +1671,7 @@ impl StorageBackend for PostgresStorage {
                AND ($5::bigint IS NULL OR i.project_id = $5)
                AND ($6::bigint IS NULL OR i.last_seen >= $6)
                AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))
+               AND ($10::text IS NULL OR left(i.culprit, length($10)) = $10)
              ORDER BY {order} LIMIT $8 OFFSET $9"
         );
 
@@ -1682,6 +1685,7 @@ impl StorageBackend for PostgresStorage {
             .bind(q_text)
             .bind(limit)
             .bind(offset)
+            .bind(&p.culprit_prefix)
             .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1708,7 +1712,8 @@ impl StorageBackend for PostgresStorage {
                    AND ($4::text IS NULL OR i.last_release = $4 OR i.first_release = $4)
                    AND ($5::bigint IS NULL OR i.project_id = $5)
                    AND ($6::bigint IS NULL OR i.last_seen >= $6)
-                   AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))",
+                   AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))
+                   AND ($8::text IS NULL OR left(i.culprit, length($8)) = $8)",
             )
             .bind(&p.status)
             .bind(&p.level)
@@ -1717,6 +1722,7 @@ impl StorageBackend for PostgresStorage {
             .bind(p.project_id)
             .bind(p.since_ms)
             .bind(q_text)
+            .bind(&p.culprit_prefix)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1972,19 +1978,25 @@ impl StorageBackend for PostgresStorage {
         since_ms: i64,
     ) -> Result<Vec<TransactionSummaryDto>, String> {
         let mut tx = self.begin_tenant(ctx.organization_id).await?;
+        // Bounded input: newest MAX_TRANSACTION_SAMPLE rows of the window, then top names only.
         let agg: Vec<(String, String, i64, i64, f64, i64)> = sqlx::query_as(
-            "SELECT name, MAX(op), COUNT(*)::bigint,
-                    COALESCE(SUM(CASE WHEN status NOT IN ('ok', '') THEN 1 ELSE 0 END), 0)::bigint,
+            "WITH s AS (
+                SELECT name, op, status, duration_ms, timestamp_ms
+                FROM transaction_events WHERE timestamp_ms >= $1
+                ORDER BY timestamp_ms DESC LIMIT $3
+             )
+             SELECT name, MAX(op), COUNT(*)::bigint,
+                    COALESCE(SUM(CASE WHEN status NOT IN ('ok', 'cancelled', 'unknown', '') THEN 1 ELSE 0 END), 0)::bigint,
                     COALESCE(AVG(LEAST(GREATEST(duration_ms, 0.0), 86400000.0)), 0)::float8,
                     MAX(timestamp_ms)
-             FROM transaction_events
-             WHERE timestamp_ms >= $1
+             FROM s
              GROUP BY name
              ORDER BY COUNT(*) DESC, name ASC
              LIMIT $2",
         )
         .bind(since_ms)
         .bind(MAX_TRANSACTION_NAMES)
+        .bind(MAX_TRANSACTION_SAMPLE)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_pg_err)?;
@@ -1992,13 +2004,18 @@ impl StorageBackend for PostgresStorage {
             Vec::new()
         } else {
             sqlx::query_as(
-                "WITH r AS (
-                    SELECT name,
-                           LEAST(GREATEST(duration_ms, 0.0), 86400000.0)::float8 AS d,
-                           ROW_NUMBER() OVER (PARTITION BY name ORDER BY duration_ms) AS rn,
-                           COUNT(*) OVER (PARTITION BY name) AS n
-                    FROM transaction_events
-                    WHERE timestamp_ms >= $1
+                "WITH s AS (
+                    SELECT name, duration_ms, timestamp_ms
+                    FROM transaction_events WHERE timestamp_ms >= $1
+                    ORDER BY timestamp_ms DESC LIMIT $3
+                 ),
+                 top AS (SELECT name FROM s GROUP BY name ORDER BY COUNT(*) DESC, name ASC LIMIT $2),
+                 r AS (
+                    SELECT s.name AS name,
+                           LEAST(GREATEST(s.duration_ms, 0.0), 86400000.0)::float8 AS d,
+                           ROW_NUMBER() OVER (PARTITION BY s.name ORDER BY s.duration_ms) AS rn,
+                           COUNT(*) OVER (PARTITION BY s.name) AS n
+                    FROM s JOIN top ON top.name = s.name
                  )
                  SELECT name,
                         MAX(CASE WHEN rn = n / 2 + 1 THEN d END),
@@ -2008,6 +2025,8 @@ impl StorageBackend for PostgresStorage {
                  GROUP BY name",
             )
             .bind(since_ms)
+            .bind(MAX_TRANSACTION_NAMES)
+            .bind(MAX_TRANSACTION_SAMPLE)
             .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?
@@ -2045,7 +2064,10 @@ impl StorageBackend for PostgresStorage {
         let org_id = ctx.organization_id;
         let mut tx = self.begin_tenant(org_id).await?;
         let pid: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE organization_id = $1 AND slug = $2")
+            // FOR UPDATE serialises concurrent replacements of the same project inventory.
+            sqlx::query_scalar(
+                "SELECT id FROM projects WHERE organization_id = $1 AND slug = $2 FOR UPDATE",
+            )
                 .bind(org_id)
                 .bind(project_slug)
                 .fetch_optional(&mut *tx)
@@ -2101,10 +2123,13 @@ impl StorageBackend for PostgresStorage {
         &self,
         ctx: &TenantCtx,
         project_slug: &str,
-        hour_ts_ms: i64,
+        window_start_ms: i64,
         window_end_ms: i64,
+        body_sha256: &str,
         rows: Vec<RouteMetricRow>,
-    ) -> Result<Option<(usize, usize)>, String> {
+    ) -> Result<Option<RouteIngestOutcome>, String> {
+        let hour_ts_ms =
+            window_start_ms - window_start_ms.rem_euclid(crate::domain::routes::HOUR_MS);
         let org_id = ctx.organization_id;
         let mut tx = self.begin_tenant(org_id).await?;
         let pid: Option<i64> =
@@ -2117,6 +2142,30 @@ impl StorageBackend for PostgresStorage {
         let Some(pid) = pid else {
             return Ok(None);
         };
+        let fresh = sqlx::query(
+            "INSERT INTO route_metrics_dedupe
+                (organization_id, project_id, window_start_ms, window_end_ms, body_sha256, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(org_id)
+        .bind(pid)
+        .bind(window_start_ms)
+        .bind(window_end_ms)
+        .bind(body_sha256)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .rows_affected();
+        if fresh == 0 {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(Some(RouteIngestOutcome {
+                accepted: 0,
+                unmatched: 0,
+                duplicate: true,
+            }));
+        }
         let inv: Vec<(String, String)> =
             sqlx::query_as("SELECT method, path FROM route_inventory WHERE project_id = $1")
                 .bind(pid)
@@ -2185,7 +2234,11 @@ impl StorageBackend for PostgresStorage {
             .map_err(map_pg_err)?;
         }
         tx.commit().await.map_err(map_pg_err)?;
-        Ok(Some((accepted, unmatched)))
+        Ok(Some(RouteIngestOutcome {
+            accepted,
+            unmatched,
+            duplicate: false,
+        }))
     }
 
     async fn route_stats_raw(
@@ -2233,7 +2286,7 @@ impl StorageBackend for PostgresStorage {
                     SUM(b9)::bigint AS b9, SUM(b10)::bigint AS b10, SUM(b11)::bigint AS b11,
                     MAX(last_seen_ms)::bigint AS last_seen_ms
              FROM route_metrics_hourly
-             WHERE project_id = $1 AND hour_ts + 3600000 > $2
+             WHERE project_id = $1 AND hour_ts > $2 - 3600000
              GROUP BY method, path",
         )
         .bind(pid)
@@ -2255,11 +2308,16 @@ impl StorageBackend for PostgresStorage {
             }
             raw.metrics.insert((r.get("method"), r.get("path")), agg);
         }
+        // Restricted to inventory keys; newest issue per route wins `last_issue_id`.
         let issue_rows: Vec<(String, i64, i64)> = sqlx::query_as(
-            "SELECT substr(culprit, 1, position(' (' in culprit) - 1) AS k, COUNT(*)::bigint, MAX(id)::bigint
-             FROM issues
-             WHERE project_id = $1 AND status = 'unresolved' AND position(' (' in culprit) > 0
-             GROUP BY 1",
+            "SELECT k, COUNT(*)::bigint, (array_agg(id ORDER BY last_seen DESC, id DESC))[1]::bigint
+             FROM (
+                SELECT substr(culprit, 1, position(' (' in culprit) - 1) AS k, id, last_seen
+                FROM issues
+                WHERE project_id = $1 AND status = 'unresolved' AND position(' (' in culprit) > 0
+             ) x
+             WHERE k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = $1)
+             GROUP BY k",
         )
         .bind(pid)
         .fetch_all(&mut *tx)
@@ -3878,6 +3936,11 @@ impl StorageBackend for PostgresStorage {
                 .map_err(map_pg_err)?;
             sqlx::query("DELETE FROM route_metrics_hourly WHERE hour_ts < $1")
                 .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            sqlx::query("DELETE FROM route_metrics_dedupe WHERE created_at < $1")
+                .bind(now - crate::domain::routes::DEDUPE_TTL_MS)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;

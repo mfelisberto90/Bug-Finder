@@ -283,6 +283,7 @@ export interface RouteStat {
   error_rate_5xx: number;
   p50_ms: number | null;
   p95_ms: number | null;
+  p50_over: boolean;
   p95_over: boolean;
   open_issues: number;
   last_issue_id: string | null;

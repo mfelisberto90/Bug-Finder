@@ -77,6 +77,9 @@ interface AppStateModel {
   issues: IssueSummary[];
   issueFilterStatus: string;
   issueSearch: string;
+  issueCulpritPrefix: string;
+  issueRouteLabel: string;
+  issueProjectId: number | null;
   issueSort: "date" | "freq" | "new";
   issueTotalHits: number;
   selectedIssue: IssueSummary | null;
@@ -164,6 +167,9 @@ const state: AppStateModel = {
   issues: [],
   issueFilterStatus: "unresolved",
   issueSearch: "",
+  issueCulpritPrefix: "",
+  issueRouteLabel: "",
+  issueProjectId: null,
   issueSort: "date",
   issueTotalHits: 0,
   selectedIssue: null,
@@ -621,6 +627,9 @@ function purgeSensitiveClientState(keepSessionOrg = false): void {
   stopConnectSse();
   state.projects = [];
   state.issues = [];
+  state.issueCulpritPrefix = "";
+  state.issueRouteLabel = "";
+  state.issueProjectId = null;
   state.issueTotalHits = 0;
   state.selectedIssue = null;
   state.selectedIssueEvent = null;
@@ -742,6 +751,10 @@ async function fetchIssuesPage(append: boolean): Promise<void> {
     limit: String(ISSUES_PAGE_SIZE),
     offset: String(offset)
   });
+  if (state.issueCulpritPrefix) {
+    params.set("culprit_prefix", state.issueCulpritPrefix);
+    if (state.issueProjectId !== null) params.set("project", String(state.issueProjectId));
+  }
   const res = await apiFetch<IssueSummary[]>(
     `/api/0/organizations/${encodeURIComponent(state.orgSlug)}/issues/?${params.toString()}`
   );
@@ -782,7 +795,10 @@ async function fetchLogsPage(append: boolean): Promise<void> {
   }
 }
 
+let routesFetchSeq = 0;
+
 async function fetchRoutes(): Promise<void> {
+  const seq = ++routesFetchSeq;
   if (!state.projects.some((p) => p.slug === state.routeProject)) {
     state.routeProject = state.projects[0]?.slug || "";
   }
@@ -795,6 +811,8 @@ async function fetchRoutes(): Promise<void> {
   const res = await apiFetch<RouteStat[]>(
     `/api/0/organizations/${encodeURIComponent(state.orgSlug)}/routes/?${params.toString()}`
   );
+  // A newer request started while this one was in flight: drop the stale answer.
+  if (seq !== routesFetchSeq) return;
   state.routes = res.ok && res.data ? res.data : [];
   state.routesLoaded = true;
   if (!res.ok) showToast(res.error || "Failed loading routes");
@@ -1232,6 +1250,12 @@ function renderIssuesTab(): string {
       <button type="button" id="btn-open-issue-filters">Filters (${esc(state.issueFilterStatus || "all")})</button>
     </div>
 
+    ${
+      state.issueCulpritPrefix
+        ? `<div class="toolbar"><span class="mono">Route filter: ${esc(state.issueRouteLabel)}</span><button type="button" id="btn-clear-route-filter">Clear route filter</button></div>`
+        : ""
+    }
+
     ${renderDataTable("issues-cap", "Issues table", ["Issue", "Level", "Status", "Events", "Users", "Last Seen"], rowsHtml)}
 
     <div class="pager-row">
@@ -1383,9 +1407,11 @@ function routeSortHeader(key: RouteSortKey, label: string): string {
 function renderRoutesTab(): string {
   const zones = Array.from(new Set(state.routes.map((r) => r.zone).filter((z) => z))).sort();
   const rows = visibleRoutes();
-  const totalCount = state.routes.reduce((a, r) => a + r.count, 0);
-  const total5xx = state.routes.reduce((a, r) => a + r.c5xx, 0);
-  const noTestCount = state.routes.filter((r) => r.no_test).length;
+  // KPIs describe the inventory only; the synthetic "* UNMATCHED" row is excluded.
+  const inventoryRoutes = state.routes.filter((r) => r.method !== "*");
+  const totalCount = inventoryRoutes.reduce((a, r) => a + r.count, 0);
+  const total5xx = inventoryRoutes.reduce((a, r) => a + r.c5xx, 0);
+  const noTestCount = inventoryRoutes.filter((r) => r.no_test).length;
   const projectOptions = state.projects
     .map(
       (p) =>
@@ -1421,7 +1447,7 @@ function renderRoutesTab(): string {
             <td data-label="4xx" class="tabular">${r.c4xx}</td>
             <td data-label="5xx" class="tabular">${r.c5xx}</td>
             <td data-label="% 5xx" class="tabular">${pct}</td>
-            <td data-label="p50" class="tabular">${fmtMs(r.p50_ms)}</td>
+            <td data-label="p50" class="tabular">${fmtMs(r.p50_ms, r.p50_over)}</td>
             <td data-label="p95" class="tabular">${fmtMs(r.p95_ms, r.p95_over)}</td>
             <td data-label="Open issues" class="tabular">${issueCell}</td>
           </tr>`;
@@ -1457,7 +1483,7 @@ function renderRoutesTab(): string {
     </div>
 
     <div class="kpi-grid">
-      <div class="card"><div class="kpi-label">Routes in inventory</div><div class="kpi-value tabular">${state.routes.length}</div></div>
+      <div class="card"><div class="kpi-label">Routes in inventory</div><div class="kpi-value tabular">${inventoryRoutes.length}</div></div>
       <div class="card"><div class="kpi-label">Requests</div><div class="kpi-value tabular">${totalCount}</div></div>
       <div class="card"><div class="kpi-label">5xx responses</div><div class="kpi-value tabular">${total5xx}</div></div>
       <div class="card"><div class="kpi-label">Without tests</div><div class="kpi-value tabular">${noTestCount}</div></div>
@@ -3575,7 +3601,11 @@ function bindMainPaneDelegation(mainPane: HTMLElement): void {
       return;
     }
     if (btn.dataset.routeIssues) {
-      state.issueSearch = btn.dataset.routeIssues;
+      // Exact route culprit prefix "<METHOD> <path> (" scoped to the selected project.
+      state.issueSearch = "";
+      state.issueRouteLabel = btn.dataset.routeIssues;
+      state.issueCulpritPrefix = `${btn.dataset.routeIssues} (`;
+      state.issueProjectId = state.projects.find((pr) => pr.slug === state.routeProject)?.id ?? null;
       state.issueFilterStatus = "unresolved";
       await switchTab("issues");
       return;
@@ -3752,6 +3782,13 @@ function bindMainPaneDelegation(mainPane: HTMLElement): void {
       }
       case "btn-load-more-logs":
         await fetchLogsPage(true);
+        renderMainPane();
+        break;
+      case "btn-clear-route-filter":
+        state.issueCulpritPrefix = "";
+        state.issueRouteLabel = "";
+        state.issueProjectId = null;
+        await fetchIssuesPage(false);
         renderMainPane();
         break;
       case "btn-refresh-routes":

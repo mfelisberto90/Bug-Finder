@@ -307,6 +307,18 @@ CREATE TABLE IF NOT EXISTS route_metrics_hourly (
 CREATE INDEX IF NOT EXISTS idx_route_metrics_hour ON route_metrics_hourly(hour_ts);
 CREATE INDEX IF NOT EXISTS idx_route_metrics_org ON route_metrics_hourly(organization_id, project_id, hour_ts);
 
+-- Replay guard for POST route-metrics: identical body + window is summed once (24 h TTL)
+CREATE TABLE IF NOT EXISTS route_metrics_dedupe (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    window_start_ms BIGINT NOT NULL,
+    window_end_ms BIGINT NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (project_id, window_start_ms, window_end_ms, body_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_dedupe_created ON route_metrics_dedupe(created_at);
+
 CREATE TABLE IF NOT EXISTS uptime_monitors (
     id BIGSERIAL PRIMARY KEY,
     organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -592,6 +604,7 @@ DECLARE
         'hourly_stats',
         'route_inventory',
         'route_metrics_hourly',
+        'route_metrics_dedupe',
         'uptime_monitors',
         'uptime_checks',
         'alert_rules',
