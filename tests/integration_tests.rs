@@ -1221,6 +1221,124 @@ async fn postgres_rls_live_isolation_test() {
         );
         let _ = rls_tx.rollback().await;
     }
+
+    // Route inventory + hourly metrics: storage round-trip, FORCE RLS fail-closed, cross-tenant WITH CHECK
+    {
+        use bugfinder::domain::routes::{RouteInventoryRowIn, RouteMetricRow};
+        let inv = vec![RouteInventoryRowIn {
+            method: "GET".into(),
+            path: "/api/v2/deals/:id".into(),
+            zone: "crm".into(),
+            no_test: false,
+        }];
+        let up = app_backend
+            .replace_route_inventory(&ctx1, "proj1", &inv)
+            .await
+            .unwrap();
+        assert_eq!(up, Some((1, 0)));
+        assert_eq!(
+            app_backend
+                .replace_route_inventory(&ctx1, "secret-proj-2", &inv)
+                .await
+                .unwrap(),
+            None,
+            "org1 must not reach org2's project"
+        );
+        let mk = |n: i64| RouteMetricRow {
+            method: "GET".into(),
+            path: "/api/v2/deals/:id".into(),
+            count: n,
+            c2xx: n,
+            c4xx: 0,
+            c5xx: 0,
+            dropped: 0,
+            buckets: [n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let hour = (bugfinder::domain::models::now_ms() / 3_600_000) * 3_600_000;
+        let mut bodies = Vec::new();
+        for (k, n) in [2i64, 3].into_iter().enumerate() {
+            let sha = format!("pg-body-{k}");
+            let r = app_backend
+                .ingest_route_metrics(&ctx1, "proj1", hour, hour + 60_000, &sha, vec![mk(n)])
+                .await
+                .unwrap()
+                .expect("project visible");
+            assert_eq!((r.accepted, r.unmatched, r.duplicate), (1, 0, false));
+            bodies.push(sha);
+        }
+        let replay = app_backend
+            .ingest_route_metrics(&ctx1, "proj1", hour, hour + 60_000, &bodies[0], vec![mk(2)])
+            .await
+            .unwrap()
+            .expect("project visible");
+        assert!(
+            replay.duplicate,
+            "identical body replay must not be summed again"
+        );
+        // concurrent inventory replacements end as exactly one of the two sets
+        let set = |p: &str| -> Vec<RouteInventoryRowIn> {
+            (0..20)
+                .map(|i| RouteInventoryRowIn {
+                    method: "GET".into(),
+                    path: format!("/{p}/{i}"),
+                    zone: String::new(),
+                    no_test: false,
+                })
+                .collect()
+        };
+        let (sa, sb) = (set("a"), set("b"));
+        let (ra, rb) = tokio::join!(
+            app_backend.replace_route_inventory(&ctx1, "proj1", &sa),
+            app_backend.replace_route_inventory(&ctx1, "proj1", &sb)
+        );
+        ra.unwrap();
+        rb.unwrap();
+        let after = app_backend
+            .route_stats_raw(&ctx1, "proj1", hour - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.inventory.len(),
+            20,
+            "inventory must not be the union of both sets"
+        );
+        let raw = app_backend
+            .route_stats_raw(&ctx1, "proj1", hour - 1)
+            .await
+            .unwrap()
+            .expect("project visible to its own org");
+        let agg = raw
+            .metrics
+            .get(&("GET".to_string(), "/api/v2/deals/:id".to_string()))
+            .expect("hourly rows summed");
+        assert_eq!((agg.count, agg.buckets[0]), (5, 5));
+        for tbl in ["route_inventory", "route_metrics_hourly"] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {tbl}"))
+                .fetch_one(app_pg.pool())
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "FORCE RLS fail-closed failed on {tbl} without GUCs");
+        }
+        let mut rtx = app_pg.pool().begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.current_tenant_id', '999999', true)")
+            .execute(&mut *rtx)
+            .await
+            .unwrap();
+        let cross = sqlx::query(
+            "INSERT INTO route_inventory (organization_id, project_id, method, path, zone, no_test, updated_at)
+             VALUES ($1, $2, 'GET', '/evil', '', false, 1)",
+        )
+        .bind(org1.id)
+        .bind(proj1.id)
+        .execute(&mut *rtx)
+        .await;
+        assert!(
+            cross.is_err(),
+            "route_inventory WITH CHECK must reject a foreign organization_id"
+        );
+        let _ = rtx.rollback().await;
+    }
 }
 
 #[tokio::test]
@@ -5170,4 +5288,959 @@ async fn v2_1_security_hardening_regression_test() {
     .await;
     assert_eq!(pw_reauth_st, StatusCode::FORBIDDEN);
     assert_eq!(pw_reauth_body["code"], "mfa_step_up_required");
+}
+
+// ---------------------------------------------------------------------------
+// Route inventory, per-route metrics and transaction summaries
+// ---------------------------------------------------------------------------
+
+async fn mint_token(
+    router: &axum::Router,
+    owner_hdrs: &[(&str, &str)],
+    role: &str,
+    scopes: &[&str],
+) -> String {
+    let (st, _, body) = send_json(
+        router,
+        "POST",
+        "/api/0/api-tokens/",
+        owner_hdrs,
+        json!({ "name": format!("t-{role}"), "role": role, "scopes": scopes }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "token create: {body}");
+    format!("Bearer {}", body["token"].as_str().unwrap())
+}
+
+fn metric_row(method: &str, path: &str, buckets: [i64; 12], c5xx: i64) -> Value {
+    let count: i64 = buckets.iter().sum();
+    json!({
+        "method": method, "path": path, "count": count,
+        "c2xx": count - c5xx, "c4xx": 0, "c5xx": c5xx, "dropped": 0,
+        "buckets": buckets,
+    })
+}
+
+fn route_by<'a>(list: &'a Value, method: &str, path: &str) -> &'a Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["method"] == method && r["path"] == path)
+        .unwrap_or_else(|| panic!("route {method} {path} missing in {list}"))
+}
+
+#[tokio::test]
+async fn route_inventory_metrics_isolation_validation_and_transactions_test() {
+    let (_dir, state, router, dsn_key, project_id) = setup_test_app().await;
+    let (owner_cookie, owner_csrf) =
+        login_cookie_and_csrf(&router, "owner@alpha.test", "StrongPassword123!").await;
+    let owner_hdrs = [
+        (header::COOKIE.as_str(), owner_cookie.as_str()),
+        ("x-csrf-token", owner_csrf.as_str()),
+    ];
+    let admin = mint_token(
+        &router,
+        &owner_hdrs,
+        "admin",
+        &["project:write", "event:write", "event:read"],
+    )
+    .await;
+    let viewer = mint_token(&router, &owner_hdrs, "viewer", &["event:read"]).await;
+    let writer_only = mint_token(&router, &owner_hdrs, "member", &["event:write"]).await;
+    let a = header::AUTHORIZATION.as_str();
+
+    // A second org that owns a project with the SAME slug and its own token.
+    let beta_token = "bf_beta_org_token_for_route_isolation_test_0000000000";
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        conn.execute(
+            "INSERT INTO organizations (slug, name, created_at) VALUES ('beta', 'Org Beta', 1)",
+            [],
+        )
+        .unwrap();
+        let beta_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO users (email, name, password_hash, is_active, created_at) VALUES ('b@beta.test', 'B', 'x', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let uid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'owner')",
+            rusqlite::params![beta_id, uid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (organization_id, slug, name, platform, filters_json, created_at) VALUES (?1, 'acme-web', 'B', 'rust', '{}', 1)",
+            rusqlite::params![beta_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (organization_id, user_id, name, token_sha256, token_prefix, role, scopes, created_at)
+             VALUES (?1, ?2, 'beta', ?3, 'bf_beta', 'owner', 'project:write event:write event:read', 1)",
+            rusqlite::params![beta_id, uid, sha256_hex(beta_token.as_bytes())],
+        )
+        .unwrap();
+    }
+    let beta = format!("Bearer {beta_token}");
+
+    let inv_url = "/api/0/projects/alpha/acme-web/routes/";
+    let met_url = "/api/0/projects/alpha/acme-web/route-metrics/";
+    let get_url = "/api/0/organizations/alpha/routes/?project=acme-web&statsPeriod=24h";
+    let inv_body = json!({
+        "source": "imob-atlas", "generated_at": "2026-12-15T22:00:00Z",
+        "routes": [
+            {"method": "GET", "path": "/api/v2/deals/:id", "zone": "crm_authenticated", "no_test": false},
+            {"method": "POST", "path": "/api/v2/deals", "zone": "crm_authenticated", "no_test": true},
+            {"method": "GET", "path": "/api/v2/idle", "zone": "public"}
+        ]
+    });
+
+    // --- auth: no token 401, wrong scope 403
+    let (st, _, _) = send_json(&router, "PUT", inv_url, &[], inv_body.clone()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send_json(&router, "PUT", inv_url, &[(a, &viewer)], inv_body.clone()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        inv_url,
+        &[(a, &writer_only)],
+        inv_body.clone(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "event:write must not replace the inventory"
+    );
+    let (st, _, _) = send_json(&router, "POST", met_url, &[], json!({})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send_json(&router, "POST", met_url, &[(a, &viewer)], json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json(&router, "GET", get_url, &[], Value::Null).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send_json(&router, "GET", get_url, &[(a, &writer_only)], Value::Null).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // --- cross-org: alpha token against beta's org slug, and unknown project in own org
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        "/api/0/projects/beta/acme-web/routes/",
+        &[(a, &admin)],
+        inv_body.clone(),
+    )
+    .await;
+    assert!(
+        st == StatusCode::UNAUTHORIZED
+            || st == StatusCode::FORBIDDEN
+            || st == StatusCode::NOT_FOUND,
+        "alpha token on beta org must be rejected, got {st}"
+    );
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        "/api/0/projects/alpha/does-not-exist/routes/",
+        &[(a, &admin)],
+        inv_body.clone(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/routes/?project=does-not-exist",
+        &[(a, &admin)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/routes/",
+        &[(a, &admin)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "project query param is required"
+    );
+
+    // --- inventory validation (400) and size limit (413)
+    let bad_cases = [
+        json!({"routes": [{"method": "get", "path": "/a"}]}),
+        json!({"routes": [{"method": "TRACE", "path": "/a"}]}),
+        json!({"routes": [{"method": "GET", "path": "a"}]}),
+        json!({"routes": [{"method": "GET", "path": "/a b"}]}),
+        json!({"routes": [{"method": "GET", "path": "/a", "zone": "Bad-Zone"}]}),
+        json!({"routes": [{"method": "GET", "path": "/a"}, {"method": "GET", "path": "/a"}]}),
+        json!({"routes": [{"method": "GET", "path": "/a", "surprise": 1}]}),
+        json!({"routes": []}),
+        json!({"nothing": true}),
+    ];
+    for bad in bad_cases {
+        let (st, _, _) = send_json(&router, "PUT", inv_url, &[(a, &admin)], bad.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+    let too_many: Vec<Value> = (0..2001)
+        .map(|i| json!({"method": "GET", "path": format!("/r/{i}")}))
+        .collect();
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        inv_url,
+        &[(a, &admin)],
+        json!({ "routes": too_many }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let huge = vec![b' '; 300 * 1024];
+    let (st, _, _) = send_raw(&router, "PUT", inv_url, &[(a, &admin)], huge).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // --- inventory upsert, replace semantics and audit trail
+    let (st, _, body) = send_json(&router, "PUT", inv_url, &[(a, &admin)], inv_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"upserted": 3, "removed": 0}));
+    let (_, _, body) = send_json(&router, "PUT", inv_url, &[(a, &admin)], inv_body.clone()).await;
+    assert_eq!(
+        body,
+        json!({"upserted": 3, "removed": 0}),
+        "PUT is idempotent"
+    );
+    let (_, _, audit) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/audit-logs/",
+        &owner_hdrs,
+        Value::Null,
+    )
+    .await;
+    assert!(
+        audit
+            .to_string()
+            .contains("project.route_inventory_replaced"),
+        "inventory PUT must be audited: {audit}"
+    );
+
+    // --- GET returns every inventory route, including the ones with no traffic
+    let (st, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    let idle = route_by(&list, "GET", "/api/v2/idle");
+    assert_eq!(idle["count"], 0);
+    assert!(idle["p50_ms"].is_null() && idle["p95_ms"].is_null());
+    assert_eq!(idle["open_issues"], 0);
+    assert_eq!(route_by(&list, "POST", "/api/v2/deals")["no_test"], true);
+    assert_eq!(route_by(&list, "GET", "/api/v2/idle")["zone"], "public");
+
+    // --- metrics validation
+    let ws = chrono::Utc::now().timestamp_millis();
+    let ws = ws - ws % 3_600_000 + 1_000; // inside the current UTC hour
+    let win = |extra: Value| {
+        let mut v = json!({"window_start_ms": ws, "window_end_ms": ws + 60_000});
+        v["routes"] = extra;
+        v
+    };
+    let ok_row = metric_row(
+        "GET",
+        "/api/v2/deals/:id",
+        [0, 3, 10, 20, 5, 2, 1, 1, 0, 0, 0, 0],
+        1,
+    );
+    let mut short = ok_row.clone();
+    short["buckets"] = json!([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    let mut sum_off = ok_row.clone();
+    sum_off["count"] = json!(99);
+    let mut over = ok_row.clone();
+    over["c4xx"] = json!(100);
+    let mut neg = ok_row.clone();
+    neg["dropped"] = json!(-1);
+    let mut bad_method = ok_row.clone();
+    bad_method["method"] = json!("get");
+    let mut huge_int = ok_row.clone();
+    huge_int["c2xx"] = json!(10_000_001);
+    for bad in [short, sum_off, over, neg, bad_method, huge_int] {
+        let (st, _, b) = send_json(
+            &router,
+            "POST",
+            met_url,
+            &[(a, &admin)],
+            win(json!([bad.clone()])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}: {b}");
+    }
+    let (st, _, _) = send_json(
+        &router,
+        "POST",
+        met_url,
+        &[(a, &admin)],
+        json!({"window_start_ms": ws, "window_end_ms": ws, "routes": []}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "empty window");
+    let (st, _, _) = send_json(
+        &router,
+        "POST",
+        met_url,
+        &[(a, &admin)],
+        json!({"window_start_ms": ws, "window_end_ms": ws + 3_600_001, "routes": []}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "window longer than 1h");
+    let (st, _, _) = send_raw(
+        &router,
+        "POST",
+        met_url,
+        &[(a, &admin)],
+        vec![b' '; 70 * 1024],
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // --- two windows in the same exact hour are summed; unknown route -> UNMATCHED
+    let w1 = win(json!([
+        metric_row(
+            "GET",
+            "/api/v2/deals/:id",
+            [0, 3, 10, 20, 5, 2, 1, 1, 0, 0, 0, 0],
+            1
+        ),
+        metric_row(
+            "GET",
+            "/not/in/inventory",
+            [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            0
+        ),
+    ]));
+    let (st, _, body) = send_json(&router, "POST", met_url, &[(a, &admin)], w1).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body, json!({"accepted": 2, "unmatched": 1}));
+    let w2 = win(json!([
+        metric_row(
+            "GET",
+            "/api/v2/deals/:id",
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+            2
+        ),
+        metric_row("*", "UNMATCHED", [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0),
+    ]));
+    let (st, _, body) = send_json(&router, "POST", met_url, &[(a, &admin)], w2).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body, json!({"accepted": 2, "unmatched": 1}));
+
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    let deals = route_by(&list, "GET", "/api/v2/deals/:id");
+    assert_eq!(deals["count"], 42 + 3);
+    assert_eq!(deals["c5xx"], 3);
+    assert_eq!(deals["c2xx"], (42 - 1) + (3 - 2));
+    // 45 requests: rank(p50)=23 falls in the <=100ms bucket, rank(p95)=43 in the open-ended bucket (3 slow ones)
+    assert_eq!(deals["p50_ms"], 100);
+    assert_eq!(deals["p95_ms"], 30000);
+    assert_eq!(deals["p95_over"], true);
+    assert!((deals["error_rate_5xx"].as_f64().unwrap() - 0.0667).abs() < 1e-9);
+    assert_eq!(deals["last_seen_ms"], ws + 60_000);
+    let un = route_by(&list, "*", "UNMATCHED");
+    assert_eq!(un["count"], 5);
+    // default ordering: c5xx desc, then count desc
+    let first = &list.as_array().unwrap()[0];
+    assert_eq!(first["path"], "/api/v2/deals/:id");
+
+    // --- open issues are matched by the culprit prefix "<METHOD> <path> ("
+    let sentry_auth = format!("Sentry sentry_version=7, sentry_key={dsn_key}");
+    for (i, culprit) in [
+        "GET /api/v2/deals/:id (http_api::DbError)",
+        "GET /api/v2/deals/:id (http_status::502)",
+        "GET /api/v2/deals/:identity (http_api::DbError)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (st, _, b) = send_json(
+            &router,
+            "POST",
+            &format!("/api/{project_id}/store/"),
+            &[("x-sentry-auth", &sentry_auth)],
+            json!({"level": "error", "message": format!("route failure {i}"), "culprit": culprit}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+    }
+    state.batch_writer.flush_now().await;
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    let deals = route_by(&list, "GET", "/api/v2/deals/:id");
+    assert_eq!(
+        deals["open_issues"], 2,
+        "only exact-route culprits count: {deals}"
+    );
+    assert!(deals["last_issue_id"].as_str().is_some());
+
+    // --- inventory replace removes absent routes; a removed route's traffic becomes UNMATCHED
+    let (_, _, body) = send_json(
+        &router,
+        "PUT",
+        inv_url,
+        &[(a, &admin)],
+        json!({"routes": [{"method": "GET", "path": "/api/v2/deals/:id"}]}),
+    )
+    .await;
+    assert_eq!(body, json!({"upserted": 1, "removed": 2}));
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(route_by(&list, "GET", "/api/v2/deals/:id")["zone"], "");
+    let (st, _, body) = send_json(
+        &router,
+        "POST",
+        met_url,
+        &[(a, &admin)],
+        win(json!([metric_row(
+            "GET",
+            "/api/v2/idle",
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            0
+        )])),
+    )
+    .await;
+    assert_eq!(
+        (st, body),
+        (StatusCode::ACCEPTED, json!({"accepted": 1, "unmatched": 1}))
+    );
+
+    // --- other org: its project with the same slug is untouched, and it sees none of alpha's data
+    let (st, _, beta_list) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/beta/routes/?project=acme-web",
+        &[(a, &beta)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        beta_list,
+        json!([]),
+        "beta must not see alpha's routes or metrics"
+    );
+    let (st, _, _) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/routes/?project=acme-web",
+        &[(a, &beta)],
+        Value::Null,
+    )
+    .await;
+    assert!(
+        st == StatusCode::UNAUTHORIZED
+            || st == StatusCode::FORBIDDEN
+            || st == StatusCode::NOT_FOUND,
+        "beta token on alpha org must be rejected, got {st}"
+    );
+    let (st, _, _) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/routes/?project=acme-web&statsPeriod=1y",
+        &[(a, &admin)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // --- retention removes old hourly rows
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        conn.execute(
+            "INSERT INTO route_metrics_hourly (organization_id, project_id, method, path, hour_ts, count)
+             VALUES (1, ?1, 'GET', '/old', 1000, 1)",
+            rusqlite::params![project_id],
+        )
+        .unwrap();
+    }
+    state.storage.run_maintenance(30, 512).await.unwrap();
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM route_metrics_hourly WHERE path = '/old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fresh: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM route_metrics_hourly WHERE path != '/old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
+        assert!(fresh > 0, "recent hourly rows survive retention");
+    }
+}
+
+#[tokio::test]
+async fn transaction_summary_error_count_and_sql_aggregation_test() {
+    let (_dir, state, router, dsn_key, project_id) = setup_test_app().await;
+    let (owner_cookie, _csrf) =
+        login_cookie_and_csrf(&router, "owner@alpha.test", "StrongPassword123!").await;
+    let sentry_auth = format!("Sentry sentry_version=7, sentry_key={dsn_key}");
+    let now = chrono::Utc::now().timestamp() as f64;
+    // 3 transactions for "GET /a" (1 ok, 1 empty status default, 1 internal_error), 1 for "GET /b"
+    let mut body = String::new();
+    body.push_str(&format!(
+        "{}\n",
+        json!({"event_id": "11111111111111111111111111111111"})
+    ));
+    for (name, dur, status) in [
+        ("GET /a", 0.010, "ok"),
+        ("GET /a", 0.020, "ok"),
+        ("GET /a", 0.200, "internal_error"),
+        ("GET /b", 0.100, "ok"),
+        ("GET /b", 0.100, "cancelled"),
+        ("GET /b", 0.100, "unknown"),
+    ] {
+        body.push_str(&format!("{}\n", json!({"type": "transaction"})));
+        body.push_str(&format!(
+            "{}\n",
+            json!({
+                "transaction": name,
+                "start_timestamp": now - dur,
+                "timestamp": now,
+                "contexts": {"trace": {"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "00f067aa0ba902b7", "op": "http.server", "status": status}},
+                "spans": []
+            })
+        ));
+    }
+    let (st, _, raw) = send_raw(
+        &router,
+        "POST",
+        &format!("/api/{project_id}/envelope/"),
+        &[("x-sentry-auth", &sentry_auth)],
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    state.batch_writer.flush_now().await;
+
+    let (st, _, list) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/transactions/?statsPeriod=24h",
+        &[(header::COOKIE.as_str(), owner_cookie.as_str())],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    assert_eq!(rows[0]["name"], "GET /a", "sorted by count desc");
+    assert_eq!(rows[0]["count"], 3);
+    assert_eq!(rows[0]["error_count"], 1);
+    assert_eq!(rows[0]["op"], "http.server");
+    assert_eq!(rows[0]["p50_ms"].as_f64().unwrap().round(), 20.0);
+    assert_eq!(rows[0]["p95_ms"].as_f64().unwrap().round(), 200.0);
+    assert!(rows[0]["avg_ms"].as_f64().unwrap() > 0.0);
+    assert!(rows[0]["last_seen"].is_string());
+    assert_eq!(rows[1]["name"], "GET /b");
+    assert_eq!(
+        rows[1]["error_count"], 0,
+        "ok, cancelled and unknown are not errors"
+    );
+
+    // Aggregation is per name in SQL: more rows than the old global LIMIT 2000 still count fully.
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        let ts = chrono::Utc::now().timestamp_millis();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..2500 {
+            tx.execute(
+                "INSERT INTO transaction_events (id, organization_id, project_id, name, op, status, duration_ms, trace_id, span_id, timestamp_ms)
+                 VALUES (?1, 1, ?2, 'GET /bulk', 'http.server', 'ok', 5.0, 't', 's', ?3)",
+                rusqlite::params![format!("bulk-{i}"), project_id, ts],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let (_, _, list) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/transactions/",
+        &[(header::COOKIE.as_str(), owner_cookie.as_str())],
+        Value::Null,
+    )
+    .await;
+    let bulk = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "GET /bulk")
+        .unwrap();
+    assert_eq!(bulk["count"], 2500);
+    assert_eq!(list.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn route_metrics_dedupe_window_bounds_concurrency_and_issue_hardening_test() {
+    let (_dir, state, router, dsn_key, project_id) = setup_test_app().await;
+    let (owner_cookie, owner_csrf) =
+        login_cookie_and_csrf(&router, "owner@alpha.test", "StrongPassword123!").await;
+    let owner_hdrs = [
+        (header::COOKIE.as_str(), owner_cookie.as_str()),
+        ("x-csrf-token", owner_csrf.as_str()),
+    ];
+    let admin = mint_token(
+        &router,
+        &owner_hdrs,
+        "admin",
+        &["project:write", "event:write", "event:read"],
+    )
+    .await;
+    let a = header::AUTHORIZATION.as_str();
+    let inv_url = "/api/0/projects/alpha/acme-web/routes/";
+    let met_url = "/api/0/projects/alpha/acme-web/route-metrics/";
+    let get_url = "/api/0/organizations/alpha/routes/?project=acme-web";
+
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        inv_url,
+        &[(a, &admin)],
+        json!({"routes": [
+            {"method": "GET", "path": "/api/v2/deals/:id"},
+            {"method": "GET", "path": "/api/v2/other"}
+        ]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // I2: window bounds (older than 2h, or more than 5 min ahead) are rejected
+    let now = chrono::Utc::now().timestamp_millis();
+    let row = metric_row(
+        "GET",
+        "/api/v2/deals/:id",
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        0,
+    );
+    for start in [now - 3 * 3_600_000, now + 10 * 60_000] {
+        let (st, _, b) = send_json(
+            &router,
+            "POST",
+            met_url,
+            &[(a, &admin)],
+            json!({"window_start_ms": start, "window_end_ms": start + 60_000, "routes": [row.clone()]}),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "window at {start} must be rejected: {b}"
+        );
+    }
+
+    // I1: an identical body for the same window is summed once; a different body still sums
+    let ws = now - 120_000;
+    let body_a =
+        json!({"window_start_ms": ws, "window_end_ms": ws + 60_000, "routes": [row.clone()]});
+    let (st, _, first) = send_json(&router, "POST", met_url, &[(a, &admin)], body_a.clone()).await;
+    assert_eq!(
+        (st, first),
+        (StatusCode::ACCEPTED, json!({"accepted": 1, "unmatched": 0}))
+    );
+    let (st, _, dup) = send_json(&router, "POST", met_url, &[(a, &admin)], body_a.clone()).await;
+    assert_eq!(
+        (st, dup),
+        (
+            StatusCode::ACCEPTED,
+            json!({"accepted": 0, "unmatched": 0, "duplicate": true})
+        )
+    );
+    let other = metric_row(
+        "GET",
+        "/api/v2/other",
+        [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        0,
+    );
+    let body_b = json!({"window_start_ms": ws, "window_end_ms": ws + 60_000, "routes": [other]});
+    let (st, _, split) = send_json(&router, "POST", met_url, &[(a, &admin)], body_b).await;
+    assert_eq!(
+        (st, split),
+        (StatusCode::ACCEPTED, json!({"accepted": 1, "unmatched": 0}))
+    );
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(
+        route_by(&list, "GET", "/api/v2/deals/:id")["count"],
+        1,
+        "replay not summed twice"
+    );
+    assert_eq!(route_by(&list, "GET", "/api/v2/other")["count"], 2);
+    // M5: p50_over is exposed like p95_over
+    assert_eq!(route_by(&list, "GET", "/api/v2/other")["p50_over"], false);
+
+    // dedupe rows expire with retention (older than 24h are pruned)
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        conn.execute("UPDATE route_metrics_dedupe SET created_at = 1", [])
+            .unwrap();
+    }
+    state.storage.run_maintenance(30, 512).await.unwrap();
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM route_metrics_dedupe", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    // I3: concurrent replacements end as exactly one of the two sets, never their union
+    let set_a: Vec<Value> = (0..30)
+        .map(|i| json!({"method": "GET", "path": format!("/a/{i}")}))
+        .collect();
+    let set_b: Vec<Value> = (0..30)
+        .map(|i| json!({"method": "GET", "path": format!("/b/{i}")}))
+        .collect();
+    for _ in 0..5 {
+        let hdrs = [(a, admin.as_str())];
+        let (ra, rb) = tokio::join!(
+            send_json(
+                &router,
+                "PUT",
+                inv_url,
+                &hdrs,
+                json!({"routes": set_a.clone()})
+            ),
+            send_json(
+                &router,
+                "PUT",
+                inv_url,
+                &hdrs,
+                json!({"routes": set_b.clone()})
+            ),
+        );
+        assert_eq!(ra.0, StatusCode::OK);
+        assert_eq!(rb.0, StatusCode::OK);
+        let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+        let paths: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            30,
+            "inventory must be one set, got {}",
+            paths.len()
+        );
+        assert!(
+            paths.iter().all(|p| p.starts_with("/a/"))
+                || paths.iter().all(|p| p.starts_with("/b/"))
+        );
+    }
+
+    // I4 + M6 + M1: issues restricted to inventory keys, newest by last_seen, exact culprit filter
+    let (st, _, _) = send_json(
+        &router,
+        "PUT",
+        inv_url,
+        &[(a, &admin)],
+        json!({"routes": [{"method": "GET", "path": "/api/v2/deals/:id"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sentry_auth = format!("Sentry sentry_version=7, sentry_key={dsn_key}");
+    for (i, culprit) in [
+        "GET /api/v2/deals/:id (http_api::DbError)",
+        "GET /api/v2/deals/:id (http_status::502)",
+        "GET /api/v2/deals/:identity (http_api::DbError)",
+        "GET /not/in/inventory (http_api::DbError)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (st, _, b) = send_json(
+            &router,
+            "POST",
+            &format!("/api/{project_id}/store/"),
+            &[("x-sentry-auth", &sentry_auth)],
+            json!({"level": "error", "message": format!("failure {i}"), "culprit": culprit}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+    }
+    state.batch_writer.flush_now().await;
+    // make the LOWER id the most recently seen one
+    let low_id: i64;
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        low_id = conn
+            .query_row(
+                "SELECT MIN(id) FROM issues WHERE culprit LIKE 'GET /api/v2/deals/:id (%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE issues SET last_seen = last_seen + 1000000 WHERE id = ?1",
+            [low_id],
+        )
+        .unwrap();
+    }
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    let deals = route_by(&list, "GET", "/api/v2/deals/:id");
+    assert_eq!(deals["open_issues"], 2);
+    assert_eq!(
+        deals["last_issue_id"],
+        low_id.to_string(),
+        "newest last_seen wins, not MAX(id)"
+    );
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        1,
+        "no row for routes outside the inventory"
+    );
+    // N4: "* UNMATCHED (...)" culprits show up as open_issues on the UNMATCHED row
+    let (st, _, b) = send_json(
+        &router,
+        "POST",
+        &format!("/api/{project_id}/store/"),
+        &[("x-sentry-auth", &sentry_auth)],
+        json!({"level": "error", "message": "no route", "culprit": "* UNMATCHED (http_status::502)"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    state.batch_writer.flush_now().await;
+    let (_, _, list) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(route_by(&list, "*", "UNMATCHED")["open_issues"], 1);
+
+    let enc = "GET%20/api/v2/deals/:id%20(";
+    let (st, _, issues) = send_json(
+        &router,
+        "GET",
+        &format!(
+            "/api/0/organizations/alpha/issues/?project={project_id}&culprit_prefix={enc}&query=is:unresolved"
+        ),
+        &[(a, &admin)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let culprits: Vec<&str> = issues
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["culprit"].as_str().unwrap())
+        .collect();
+    assert_eq!(culprits.len(), 2, "exact culprit prefix only: {culprits:?}");
+    assert!(culprits
+        .iter()
+        .all(|c| c.starts_with("GET /api/v2/deals/:id (")));
+    let (_, _, none) = send_json(
+        &router,
+        "GET",
+        &format!(
+            "/api/0/organizations/alpha/issues/?project={}&culprit_prefix={enc}",
+            project_id + 999
+        ),
+        &[(a, &admin)],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        none.as_array().unwrap().len(),
+        0,
+        "project scope is honoured"
+    );
+
+    // M8: storage failures are logged and the body stays generic
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        conn.execute("DROP TABLE route_metrics_hourly", []).unwrap();
+    }
+    let (st, _, body) = send_json(&router, "GET", get_url, &[(a, &admin)], Value::Null).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body, json!({"error": "Internal server error"}));
+}
+
+#[tokio::test]
+async fn transaction_summary_input_is_bounded_to_recent_sample_test() {
+    let (_dir, state, router, _dsn, project_id) = setup_test_app().await;
+    let (owner_cookie, _csrf) =
+        login_cookie_and_csrf(&router, "owner@alpha.test", "StrongPassword123!").await;
+    // 60 000 events: 55 000 spread over 5 heavy names (older) + 5 000 distinct names (newer)
+    // plus 5 000 more distinct names, so the window holds 10 005 names and exceeds the sample.
+    {
+        let conn = rusqlite::Connection::open(state.config.sqlite_path()).unwrap();
+        let base = chrono::Utc::now().timestamp_millis() - 3_600_000;
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO transaction_events (id, organization_id, project_id, name, op, status, duration_ms, trace_id, span_id, timestamp_ms)
+                     VALUES (?1, 1, ?2, ?3, 'http.server', 'ok', ?4, 't', 's', ?5)",
+                )
+                .unwrap();
+            for i in 0..60_000i64 {
+                let name = if i < 50_000 {
+                    format!("heavy{}", i % 5)
+                } else {
+                    format!("n{}", i - 50_000)
+                };
+                ins.execute(rusqlite::params![
+                    format!("e{i}"),
+                    project_id,
+                    name,
+                    (i % 97) as f64,
+                    base + i
+                ])
+                .unwrap();
+            }
+            // 10 000 older rows with unique names fall outside the 50 000 newest
+            for i in 0..10_000i64 {
+                ins.execute(rusqlite::params![
+                    format!("old{i}"),
+                    project_id,
+                    format!("old{i}"),
+                    1.0,
+                    base - 1 - i
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let (st, _, list) = send_json(
+        &router,
+        "GET",
+        "/api/0/organizations/alpha/transactions/?statsPeriod=24h",
+        &[(header::COOKIE.as_str(), owner_cookie.as_str())],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rows = list.as_array().unwrap();
+    assert!(rows.len() <= 500, "at most 500 names, got {}", rows.len());
+    let total: i64 = rows.iter().map(|r| r["count"].as_i64().unwrap()).sum();
+    assert!(
+        total <= 50_000,
+        "reads at most the 50 000 newest events, summed {total}"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| !r["name"].as_str().unwrap().starts_with("old")),
+        "older rows are outside the sample"
+    );
+    let heavy = rows
+        .iter()
+        .find(|r| r["name"] == "heavy0")
+        .expect("heavy name present");
+    assert!(
+        heavy["p95_ms"].as_f64().unwrap() > 0.0,
+        "percentiles are computed for top names"
+    );
 }

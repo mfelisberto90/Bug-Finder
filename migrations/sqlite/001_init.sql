@@ -451,3 +451,57 @@ CREATE TABLE IF NOT EXISTS shield_quarantine (
     UNIQUE(organization_id, project_id, subject_type, subject_hmac)
 );
 CREATE INDEX IF NOT EXISTS idx_shield_quarantine_exp ON shield_quarantine(organization_id, project_id, expires_at);
+
+-- Route inventory + hourly per-route metrics (Imob ON integration)
+CREATE TABLE IF NOT EXISTS route_inventory (
+    organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    zone TEXT NOT NULL DEFAULT '',
+    no_test INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, method, path)
+);
+CREATE INDEX IF NOT EXISTS idx_route_inventory_org ON route_inventory(organization_id, project_id);
+
+CREATE TABLE IF NOT EXISTS route_metrics_hourly (
+    organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    c2xx INTEGER NOT NULL DEFAULT 0,
+    c4xx INTEGER NOT NULL DEFAULT 0,
+    c5xx INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0,
+    b0 INTEGER NOT NULL DEFAULT 0,
+    b1 INTEGER NOT NULL DEFAULT 0,
+    b2 INTEGER NOT NULL DEFAULT 0,
+    b3 INTEGER NOT NULL DEFAULT 0,
+    b4 INTEGER NOT NULL DEFAULT 0,
+    b5 INTEGER NOT NULL DEFAULT 0,
+    b6 INTEGER NOT NULL DEFAULT 0,
+    b7 INTEGER NOT NULL DEFAULT 0,
+    b8 INTEGER NOT NULL DEFAULT 0,
+    b9 INTEGER NOT NULL DEFAULT 0,
+    b10 INTEGER NOT NULL DEFAULT 0,
+    b11 INTEGER NOT NULL DEFAULT 0,
+    last_seen_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, method, path, hour_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_hour ON route_metrics_hourly(hour_ts);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_org ON route_metrics_hourly(organization_id, project_id, hour_ts);
+
+-- Replay guard for POST route-metrics: identical body + window is summed once (24 h TTL)
+CREATE TABLE IF NOT EXISTS route_metrics_dedupe (
+    organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    window_start_ms INTEGER NOT NULL,
+    window_end_ms INTEGER NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, window_start_ms, window_end_ms, body_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_dedupe_created ON route_metrics_dedupe(created_at);

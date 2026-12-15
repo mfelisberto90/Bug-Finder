@@ -6,6 +6,9 @@ use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::envelope::{CheckInItem, SessionUpdate};
 use crate::domain::fingerprint::ComputedIssueMetadata;
 use crate::domain::models::*;
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::security::crypto::{open_secret_with_keyring, seal_secret_v2};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -96,59 +99,46 @@ impl StormSampler {
     }
 }
 
-pub fn compute_transaction_summaries(
-    rows: Vec<(String, String, f64, i64)>,
-) -> Vec<TransactionSummaryDto> {
-    struct Acc {
-        op: String,
-        durs: Vec<f64>,
-        last_seen: i64,
-    }
-    let mut map: HashMap<String, Acc> = HashMap::new();
-    for (name, op, dur, ts) in rows {
-        let dur_clean = if dur.is_finite() {
-            dur.clamp(0.0, 86_400_000.0)
+/// Row returned by the per-name SQL aggregation of `transaction_events`.
+pub struct TransactionAggRow {
+    pub name: String,
+    pub op: String,
+    pub count: i64,
+    pub error_count: i64,
+    pub avg_ms: f64,
+    pub last_seen_ms: i64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+}
+
+/// Maximum number of distinct transaction names returned by `list_transactions`.
+pub const MAX_TRANSACTION_NAMES: i64 = 500;
+/// `list_transactions` summarises a sample: the most recent 50 000 transactions of the
+/// organisation inside the window. This bounds sort and window memory on small hosts.
+pub const MAX_TRANSACTION_SAMPLE: i64 = 50_000;
+
+pub fn transaction_summaries_from_agg(rows: Vec<TransactionAggRow>) -> Vec<TransactionSummaryDto> {
+    let r1 = |v: f64| {
+        if v.is_finite() {
+            (v * 10.0).round() / 10.0
         } else {
             0.0
-        };
-        let entry = map.entry(name).or_insert_with(|| Acc {
-            op,
-            durs: Vec::new(),
-            last_seen: ts,
-        });
-        entry.durs.push(dur_clean);
-        if ts > entry.last_seen {
-            entry.last_seen = ts;
         }
-    }
-    let mut out: Vec<TransactionSummaryDto> = map
+    };
+    let mut out: Vec<TransactionSummaryDto> = rows
         .into_iter()
-        .map(|(name, mut acc)| {
-            acc.durs
-                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let n = acc.durs.len();
-            let sum: f64 = acc.durs.iter().sum();
-            let avg = if n > 0 { sum / n as f64 } else { 0.0 };
-            let p50 = if n > 0 { acc.durs[n / 2] } else { 0.0 };
-            let p95_idx = ((n as f64) * 0.95).floor() as usize;
-            let p95 = if n > 0 {
-                acc.durs[p95_idx.min(n - 1)]
-            } else {
-                0.0
-            };
-            TransactionSummaryDto {
-                name,
-                op: acc.op,
-                count: n as i64,
-                error_count: 0,
-                p50_ms: (p50 * 10.0).round() / 10.0,
-                p95_ms: (p95 * 10.0).round() / 10.0,
-                avg_ms: (avg * 10.0).round() / 10.0,
-                last_seen: iso_from_ms(acc.last_seen),
-            }
+        .map(|a| TransactionSummaryDto {
+            name: a.name,
+            op: a.op,
+            count: a.count,
+            error_count: a.error_count,
+            p50_ms: r1(a.p50_ms),
+            p95_ms: r1(a.p95_ms),
+            avg_ms: r1(a.avg_ms),
+            last_seen: iso_from_ms(a.last_seen_ms),
         })
         .collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.count));
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     out
 }
 
@@ -301,6 +291,8 @@ pub struct LoginUserRecord {
 
 #[derive(Debug, Clone)]
 pub struct IssueQueryParams {
+    /// Exact prefix match on `culprit` (no wildcards), e.g. `"GET /a/:id ("`.
+    pub culprit_prefix: Option<String>,
     pub status: Option<String>,
     pub level: Option<String>,
     pub environment: Option<String>,
@@ -678,6 +670,32 @@ pub trait StorageBackend: Send + Sync {
         since_ms: i64,
     ) -> Result<Vec<TransactionSummaryDto>, String>;
     async fn get_trace_context(&self, ctx: &TenantCtx, trace_id: &str) -> Result<Value, String>;
+    /// Replace the project's route inventory. `Ok(None)` = project not found in the org.
+    /// Returns `(upserted, removed)`.
+    async fn replace_route_inventory(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        rows: &[RouteInventoryRowIn],
+    ) -> Result<Option<(usize, usize)>, String>;
+    /// Sum a 60 s summary into the hourly table. An identical body (same window and
+    /// SHA-256) seen in the last 24 h is reported as `duplicate` and not summed again.
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_route_metrics(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        body_sha256: &str,
+        rows: Vec<RouteMetricRow>,
+    ) -> Result<Option<RouteIngestOutcome>, String>;
+    async fn route_stats_raw(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        since_ms: i64,
+    ) -> Result<Option<RouteRawData>, String>;
     async fn list_releases(&self, ctx: &TenantCtx) -> Result<Vec<ReleaseHealthDto>, String>;
 
     async fn save_source_map(

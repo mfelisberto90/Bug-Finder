@@ -1,6 +1,9 @@
 use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::fingerprint::{extract_issue_metadata, should_reopen_on_regression};
 use crate::domain::models::*;
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::runtime::trim_heap;
 use crate::security::auth::{
     compute_audit_entry_hash, compute_lockout_seconds, AuditEntryHashInput,
@@ -1802,6 +1805,13 @@ impl StorageBackend for SqliteStorage {
                 sql.push_str(&format!(" AND i.project_id = ?{idx}"));
                 count_sql.push_str(&format!(" AND i.project_id = ?{idx}"));
             }
+            if let Some(ref cp) = p.culprit_prefix {
+                bind_vals.push(cp.clone().into());
+                let idx = bind_vals.len();
+                let clause = format!(" AND substr(i.culprit, 1, length(?{idx})) = ?{idx}");
+                sql.push_str(&clause);
+                count_sql.push_str(&clause);
+            }
             if let Some(since) = p.since_ms {
                 bind_vals.push(since.into());
                 let idx = bind_vals.len();
@@ -2113,27 +2123,381 @@ impl StorageBackend for SqliteStorage {
     ) -> Result<Vec<TransactionSummaryDto>, String> {
         let org_id = ctx.organization_id;
         self.read(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT name, op, duration_ms, timestamp_ms
+            // Bounded input: the newest MAX_TRANSACTION_SAMPLE rows of the window (index
+            // idx_tx_org_ts), so memory does not grow with the window size.
+            const SAMPLE: &str = "SELECT name, op, status, duration_ms, timestamp_ms
                      FROM transaction_events
                      WHERE organization_id = ?1 AND timestamp_ms >= ?2
-                     ORDER BY timestamp_ms DESC LIMIT 2000",
+                     ORDER BY timestamp_ms DESC LIMIT ?3";
+            let mut agg = conn
+                .prepare_cached(&format!(
+                    "WITH s AS ({SAMPLE})
+                     SELECT name, MAX(op), COUNT(*),
+                            SUM(CASE WHEN status NOT IN ('ok', 'cancelled', 'unknown', '') THEN 1 ELSE 0 END),
+                            AVG(MIN(MAX(duration_ms, 0.0), 86400000.0)),
+                            MAX(timestamp_ms)
+                     FROM s
+                     GROUP BY name
+                     ORDER BY COUNT(*) DESC, name ASC
+                     LIMIT ?4"
+                ))
+                .map_err(map_sqlite_err)?;
+            let mut rows_out: Vec<TransactionAggRow> = Vec::new();
+            let mut rows = agg
+                .query(params![
+                    org_id,
+                    since_ms,
+                    MAX_TRANSACTION_SAMPLE,
+                    MAX_TRANSACTION_NAMES
+                ])
+                .map_err(map_sqlite_err)?;
+            while let Some(r) = rows.next().map_err(map_sqlite_err)? {
+                rows_out.push(TransactionAggRow {
+                    name: r.get(0).map_err(map_sqlite_err)?,
+                    op: r.get(1).map_err(map_sqlite_err)?,
+                    count: r.get(2).map_err(map_sqlite_err)?,
+                    error_count: r.get(3).map_err(map_sqlite_err)?,
+                    avg_ms: r.get(4).map_err(map_sqlite_err)?,
+                    last_seen_ms: r.get(5).map_err(map_sqlite_err)?,
+                    p50_ms: 0.0,
+                    p95_ms: 0.0,
+                });
+            }
+            drop(rows);
+            drop(agg);
+            if rows_out.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Percentiles by rank, only for the top names:
+            // p50 = sorted[n/2], p95 = sorted[min(floor(n*0.95), n-1)].
+            let mut pct = conn
+                .prepare_cached(&format!(
+                    "WITH s AS ({SAMPLE}),
+                     top AS (SELECT name FROM s GROUP BY name ORDER BY COUNT(*) DESC, name ASC LIMIT ?4),
+                     r AS (
+                        SELECT s.name AS name,
+                               MIN(MAX(s.duration_ms, 0.0), 86400000.0) AS d,
+                               ROW_NUMBER() OVER (PARTITION BY s.name ORDER BY s.duration_ms) AS rn,
+                               COUNT(*) OVER (PARTITION BY s.name) AS n
+                        FROM s JOIN top ON top.name = s.name
+                     )
+                     SELECT name,
+                            MAX(CASE WHEN rn = n / 2 + 1 THEN d END),
+                            MAX(CASE WHEN rn = MIN((n * 95) / 100, n - 1) + 1 THEN d END)
+                     FROM r
+                     WHERE rn = n / 2 + 1 OR rn = MIN((n * 95) / 100, n - 1) + 1
+                     GROUP BY name"
+                ))
+                .map_err(map_sqlite_err)?;
+            let mut map: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut prows = pct
+                .query(params![
+                    org_id,
+                    since_ms,
+                    MAX_TRANSACTION_SAMPLE,
+                    MAX_TRANSACTION_NAMES
+                ])
+                .map_err(map_sqlite_err)?;
+            while let Some(r) = prows.next().map_err(map_sqlite_err)? {
+                let name: String = r.get(0).map_err(map_sqlite_err)?;
+                let p50: Option<f64> = r.get(1).map_err(map_sqlite_err)?;
+                let p95: Option<f64> = r.get(2).map_err(map_sqlite_err)?;
+                map.insert(name, (p50.unwrap_or(0.0), p95.unwrap_or(0.0)));
+            }
+            for row in rows_out.iter_mut() {
+                if let Some((a, b)) = map.get(&row.name) {
+                    row.p50_ms = *a;
+                    row.p95_ms = *b;
+                }
+            }
+            Ok(transaction_summaries_from_agg(rows_out))
+        })
+        .await
+    }
+
+    async fn replace_route_inventory(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        rows: &[RouteInventoryRowIn],
+    ) -> Result<Option<(usize, usize)>, String> {
+        let org_id = ctx.organization_id;
+        let pslug = project_slug.to_string();
+        let rows = rows.to_vec();
+        self.write(move |conn| {
+            // BEGIN IMMEDIATE takes the write lock up front; together with the single writer
+            // connection (a Mutex) concurrent replacements are strictly serialised, never merged.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let pid: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE organization_id = ?1 AND slug = ?2",
+                    params![org_id, pslug],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(pid) = pid else {
+                return Ok(None);
+            };
+            let now = now_ms();
+            let mut existing: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            {
+                let mut st = tx
+                    .prepare_cached(
+                        "SELECT method, path FROM route_inventory WHERE project_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut q = st.query(params![pid]).map_err(map_sqlite_err)?;
+                while let Some(r) = q.next().map_err(map_sqlite_err)? {
+                    existing.insert((
+                        r.get(0).map_err(map_sqlite_err)?,
+                        r.get(1).map_err(map_sqlite_err)?,
+                    ));
+                }
+            }
+            {
+                let mut up = tx
+                    .prepare_cached(
+                        "INSERT INTO route_inventory (organization_id, project_id, method, path, zone, no_test, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(project_id, method, path) DO UPDATE SET
+                            zone = excluded.zone, no_test = excluded.no_test, updated_at = excluded.updated_at",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for r in &rows {
+                    up.execute(params![org_id, pid, r.method, r.path, r.zone, r.no_test as i64, now])
+                        .map_err(map_sqlite_err)?;
+                    existing.remove(&(r.method.clone(), r.path.clone()));
+                }
+            }
+            let removed = existing.len();
+            {
+                let mut del = tx
+                    .prepare_cached(
+                        "DELETE FROM route_inventory WHERE project_id = ?1 AND method = ?2 AND path = ?3",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for (m, p) in &existing {
+                    del.execute(params![pid, m, p]).map_err(map_sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(Some((rows.len(), removed)))
+        })
+        .await
+    }
+
+    async fn ingest_route_metrics(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        body_sha256: &str,
+        rows: Vec<RouteMetricRow>,
+    ) -> Result<Option<RouteIngestOutcome>, String> {
+        let org_id = ctx.organization_id;
+        let pslug = project_slug.to_string();
+        let sha = body_sha256.to_string();
+        let hour_ts_ms =
+            window_start_ms - window_start_ms.rem_euclid(crate::domain::routes::HOUR_MS);
+        self.write(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            let pid: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE organization_id = ?1 AND slug = ?2",
+                    params![org_id, pslug],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(pid) = pid else {
+                return Ok(None);
+            };
+            let fresh = tx
+                .execute(
+                    "INSERT OR IGNORE INTO route_metrics_dedupe
+                        (organization_id, project_id, window_start_ms, window_end_ms, body_sha256, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![org_id, pid, window_start_ms, window_end_ms, sha, now_ms()],
                 )
                 .map_err(map_sqlite_err)?;
-            let mut rows = stmt
-                .query(params![org_id, since_ms])
-                .map_err(map_sqlite_err)?;
-            let mut raw = Vec::new();
-            while let Some(r) = rows.next().map_err(map_sqlite_err)? {
-                raw.push((
-                    r.get::<_, String>(0).map_err(map_sqlite_err)?,
-                    r.get::<_, String>(1).map_err(map_sqlite_err)?,
-                    r.get::<_, f64>(2).map_err(map_sqlite_err)?,
-                    r.get::<_, i64>(3).map_err(map_sqlite_err)?,
-                ));
+            if fresh == 0 {
+                return Ok(Some(RouteIngestOutcome {
+                    accepted: 0,
+                    unmatched: 0,
+                    duplicate: true,
+                }));
             }
-            Ok(compute_transaction_summaries(raw))
+            let mut inventory: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            {
+                let mut st = tx
+                    .prepare_cached(
+                        "SELECT method, path FROM route_inventory WHERE project_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut q = st.query(params![pid]).map_err(map_sqlite_err)?;
+                while let Some(r) = q.next().map_err(map_sqlite_err)? {
+                    inventory.insert((
+                        r.get(0).map_err(map_sqlite_err)?,
+                        r.get(1).map_err(map_sqlite_err)?,
+                    ));
+                }
+            }
+            let accepted = rows.len();
+            let (merged, unmatched) = crate::domain::routes::merge_against_inventory(rows, &inventory);
+            {
+                let mut up = tx
+                    .prepare_cached(
+                        "INSERT INTO route_metrics_hourly (organization_id, project_id, method, path, hour_ts,
+                            count, c2xx, c4xx, c5xx, dropped,
+                            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, last_seen_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                                 ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                         ON CONFLICT(project_id, method, path, hour_ts) DO UPDATE SET
+                            count = count + excluded.count,
+                            c2xx = c2xx + excluded.c2xx,
+                            c4xx = c4xx + excluded.c4xx,
+                            c5xx = c5xx + excluded.c5xx,
+                            dropped = dropped + excluded.dropped,
+                            b0 = b0 + excluded.b0, b1 = b1 + excluded.b1, b2 = b2 + excluded.b2,
+                            b3 = b3 + excluded.b3, b4 = b4 + excluded.b4, b5 = b5 + excluded.b5,
+                            b6 = b6 + excluded.b6, b7 = b7 + excluded.b7, b8 = b8 + excluded.b8,
+                            b9 = b9 + excluded.b9, b10 = b10 + excluded.b10, b11 = b11 + excluded.b11,
+                            last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for r in &merged {
+                    if r.count == 0 && r.dropped == 0 {
+                        continue;
+                    }
+                    let seen = if r.count > 0 { window_end_ms } else { 0 };
+                    up.execute(params![
+                        org_id, pid, r.method, r.path, hour_ts_ms,
+                        r.count, r.c2xx, r.c4xx, r.c5xx, r.dropped,
+                        r.buckets[0], r.buckets[1], r.buckets[2], r.buckets[3],
+                        r.buckets[4], r.buckets[5], r.buckets[6], r.buckets[7],
+                        r.buckets[8], r.buckets[9], r.buckets[10], r.buckets[11],
+                        seen
+                    ])
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(Some(RouteIngestOutcome {
+                accepted,
+                unmatched,
+                duplicate: false,
+            }))
+        })
+        .await
+    }
+
+    async fn route_stats_raw(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        since_ms: i64,
+    ) -> Result<Option<RouteRawData>, String> {
+        use crate::domain::routes::{RouteAgg, RouteInventoryRow, RouteIssueAgg};
+        let org_id = ctx.organization_id;
+        let pslug = project_slug.to_string();
+        self.read(move |conn| {
+            let pid: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM projects WHERE organization_id = ?1 AND slug = ?2",
+                    params![org_id, pslug],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some(pid) = pid else {
+                return Ok(None);
+            };
+            let mut raw = RouteRawData::default();
+            {
+                let mut st = conn
+                    .prepare_cached(
+                        "SELECT method, path, zone, no_test FROM route_inventory WHERE project_id = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut q = st.query(params![pid]).map_err(map_sqlite_err)?;
+                while let Some(r) = q.next().map_err(map_sqlite_err)? {
+                    raw.inventory.push(RouteInventoryRow {
+                        method: r.get(0).map_err(map_sqlite_err)?,
+                        path: r.get(1).map_err(map_sqlite_err)?,
+                        zone: r.get(2).map_err(map_sqlite_err)?,
+                        no_test: r.get::<_, i64>(3).map_err(map_sqlite_err)? != 0,
+                    });
+                }
+            }
+            {
+                let mut st = conn
+                    .prepare_cached(
+                        "SELECT method, path, SUM(count), SUM(c2xx), SUM(c4xx), SUM(c5xx),
+                                SUM(b0), SUM(b1), SUM(b2), SUM(b3), SUM(b4), SUM(b5),
+                                SUM(b6), SUM(b7), SUM(b8), SUM(b9), SUM(b10), SUM(b11),
+                                MAX(last_seen_ms)
+                         FROM route_metrics_hourly
+                         WHERE project_id = ?1 AND hour_ts > ?2 - 3600000
+                         GROUP BY method, path",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut q = st.query(params![pid, since_ms]).map_err(map_sqlite_err)?;
+                while let Some(r) = q.next().map_err(map_sqlite_err)? {
+                    let mut agg = RouteAgg {
+                        count: r.get(2).map_err(map_sqlite_err)?,
+                        c2xx: r.get(3).map_err(map_sqlite_err)?,
+                        c4xx: r.get(4).map_err(map_sqlite_err)?,
+                        c5xx: r.get(5).map_err(map_sqlite_err)?,
+                        last_seen_ms: r.get(18).map_err(map_sqlite_err)?,
+                        ..Default::default()
+                    };
+                    for (i, slot) in agg.buckets.iter_mut().enumerate() {
+                        *slot = r.get(6 + i).map_err(map_sqlite_err)?;
+                    }
+                    raw.metrics.insert(
+                        (
+                            r.get(0).map_err(map_sqlite_err)?,
+                            r.get(1).map_err(map_sqlite_err)?,
+                        ),
+                        agg,
+                    );
+                }
+            }
+            {
+                // Unresolved issues whose culprit is "<METHOD> <path> (...)", restricted to keys
+                // present in the project's inventory (paths never contain spaces). The newest
+                // issue per route wins `last_issue_id` (SQLite bare column bound to MAX()).
+                let mut st = conn
+                    .prepare_cached(
+                        "SELECT k, COUNT(*), id, MAX(last_seen) FROM (
+                            SELECT substr(culprit, 1, instr(culprit, ' (') - 1) AS k, id, last_seen
+                            FROM issues
+                            WHERE project_id = ?1 AND status = 'unresolved' AND instr(culprit, ' (') > 0
+                         )
+                         WHERE (k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = ?1) OR k = '* UNMATCHED')
+                         GROUP BY k",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut q = st.query(params![pid]).map_err(map_sqlite_err)?;
+                while let Some(r) = q.next().map_err(map_sqlite_err)? {
+                    raw.issues.insert(
+                        r.get(0).map_err(map_sqlite_err)?,
+                        RouteIssueAgg {
+                            open_issues: r.get(1).map_err(map_sqlite_err)?,
+                            last_issue_id: r.get(2).map_err(map_sqlite_err)?,
+                        },
+                    );
+                }
+            }
+            Ok(Some(raw))
         })
         .await
     }
@@ -3647,6 +4011,16 @@ impl StorageBackend for SqliteStorage {
                 "DELETE FROM security_events WHERE timestamp_ms < ?1",
                 params![cutoff_ms],
             );
+            tx.execute(
+                "DELETE FROM route_metrics_hourly WHERE hour_ts < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM route_metrics_dedupe WHERE created_at < ?1",
+                params![now - crate::domain::routes::DEDUPE_TTL_MS],
+            )
+            .map_err(map_sqlite_err)?;
             let _ = tx.execute(
                 "DELETE FROM shield_quarantine WHERE expires_at <= ?1",
                 params![now_sec],

@@ -255,6 +255,7 @@ CREATE TABLE IF NOT EXISTS transaction_events (
     spans_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     timestamp_ms BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_pg_tx_org_ts ON transaction_events(organization_id, timestamp_ms DESC);
 
 CREATE TABLE IF NOT EXISTS hourly_stats (
     organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -264,6 +265,60 @@ CREATE TABLE IF NOT EXISTS hourly_stats (
     quantity BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, bucket_hour, category)
 );
+
+-- Route inventory + hourly per-route metrics (Imob ON integration)
+CREATE TABLE IF NOT EXISTS route_inventory (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    zone TEXT NOT NULL DEFAULT '',
+    no_test BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (project_id, method, path)
+);
+CREATE INDEX IF NOT EXISTS idx_route_inventory_org ON route_inventory(organization_id, project_id);
+
+CREATE TABLE IF NOT EXISTS route_metrics_hourly (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    hour_ts BIGINT NOT NULL,
+    count BIGINT NOT NULL DEFAULT 0,
+    c2xx BIGINT NOT NULL DEFAULT 0,
+    c4xx BIGINT NOT NULL DEFAULT 0,
+    c5xx BIGINT NOT NULL DEFAULT 0,
+    dropped BIGINT NOT NULL DEFAULT 0,
+    b0 BIGINT NOT NULL DEFAULT 0,
+    b1 BIGINT NOT NULL DEFAULT 0,
+    b2 BIGINT NOT NULL DEFAULT 0,
+    b3 BIGINT NOT NULL DEFAULT 0,
+    b4 BIGINT NOT NULL DEFAULT 0,
+    b5 BIGINT NOT NULL DEFAULT 0,
+    b6 BIGINT NOT NULL DEFAULT 0,
+    b7 BIGINT NOT NULL DEFAULT 0,
+    b8 BIGINT NOT NULL DEFAULT 0,
+    b9 BIGINT NOT NULL DEFAULT 0,
+    b10 BIGINT NOT NULL DEFAULT 0,
+    b11 BIGINT NOT NULL DEFAULT 0,
+    last_seen_ms BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, method, path, hour_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_hour ON route_metrics_hourly(hour_ts);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_org ON route_metrics_hourly(organization_id, project_id, hour_ts);
+
+-- Replay guard for POST route-metrics: identical body + window is summed once (24 h TTL)
+CREATE TABLE IF NOT EXISTS route_metrics_dedupe (
+    organization_id BIGINT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    window_start_ms BIGINT NOT NULL,
+    window_end_ms BIGINT NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (project_id, window_start_ms, window_end_ms, body_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_route_metrics_dedupe_created ON route_metrics_dedupe(created_at);
 
 CREATE TABLE IF NOT EXISTS uptime_monitors (
     id BIGSERIAL PRIMARY KEY,
@@ -548,6 +603,9 @@ DECLARE
         'log_resources',
         'transaction_events',
         'hourly_stats',
+        'route_inventory',
+        'route_metrics_hourly',
+        'route_metrics_dedupe',
         'uptime_monitors',
         'uptime_checks',
         'alert_rules',

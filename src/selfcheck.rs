@@ -744,6 +744,7 @@ pub async fn evaluate_self_check(state: &AppState, ctx: &TenantCtx) -> SelfCheck
         .list_issues(
             ctx,
             &IssueQueryParams {
+                culprit_prefix: None,
                 status: None,
                 level: None,
                 environment: None,

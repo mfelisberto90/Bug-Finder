@@ -915,7 +915,13 @@ fn parse_issue_query(q: &HashMap<String, String>) -> IssueQueryParams {
         .unwrap_or(0)
         .clamp(0, 100_000);
 
+    let culprit_prefix = q
+        .get("culprit_prefix")
+        .map(|s| s.chars().take(300).collect::<String>())
+        .filter(|s| !s.is_empty());
+
     IssueQueryParams {
+        culprit_prefix,
         status,
         level,
         environment,
@@ -1455,6 +1461,10 @@ pub async fn stream_logs_sse(
 // Performance, Traces, Release Health & Source Maps
 // ----------------------------------------------------------------------------
 
+/// One summary at a time: each one can use ~13 MB of SQLite sort/window memory, and the
+/// production container has 48 MB.
+static TRANSACTIONS_SUMMARY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 pub async fn list_transactions(
     State(state): State<Arc<AppState>>,
     Path(org): Path<String>,
@@ -1472,6 +1482,7 @@ pub async fn list_transactions(
     }
     let since = parse_stats_period_ms(query.get("statsPeriod").map(String::as_str))
         .unwrap_or_else(|| now_ms() - 86_400_000);
+    let _permit = TRANSACTIONS_SUMMARY_GATE.acquire().await;
     match state.storage.list_transactions(&ctx, since).await {
         Ok(list) => json_response_maybe_gzip(&headers, &list),
         Err(e) => (
@@ -1479,6 +1490,168 @@ pub async fn list_transactions(
             Json(json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+fn bad_request(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+}
+
+fn project_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Project not found" })),
+    )
+        .into_response()
+}
+
+/// Log the storage error server-side and return a generic 500 (no internals in the body).
+fn internal_error(e: String) -> Response {
+    eprintln!("route API storage error: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "Internal server error" })),
+    )
+        .into_response()
+}
+
+/// `PUT /api/0/projects/:org/:proj/routes/` replaces the project's route inventory.
+pub async fn put_route_inventory(
+    State(state): State<Arc<AppState>>,
+    Path((org, proj)): Path<(String, String)>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    let ctx = match authenticate_api_tenant(&state, &headers, &ext, &method, Some(&org)).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_scope(&ctx, "project:write") {
+        return *r;
+    }
+    let parsed: crate::domain::routes::RouteInventoryBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(&format!("Invalid JSON body: {e}")),
+    };
+    let source = parsed.source.clone();
+    let generated_at = parsed.generated_at.clone();
+    let rows = match crate::domain::routes::validate_inventory(parsed) {
+        Ok(r) => r,
+        Err(e) => return bad_request(&e),
+    };
+    match state
+        .storage
+        .replace_route_inventory(&ctx, &proj, &rows)
+        .await
+    {
+        Ok(Some((upserted, removed))) => {
+            record_audit(
+                &state,
+                &ctx,
+                &ext,
+                "project.route_inventory_replaced",
+                "project",
+                &proj,
+                json!({
+                    "upserted": upserted,
+                    "removed": removed,
+                    "source": source,
+                    "generated_at": generated_at,
+                }),
+            )
+            .await;
+            Json(json!({ "upserted": upserted, "removed": removed })).into_response()
+        }
+        Ok(None) => project_not_found(),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// `POST /api/0/projects/:org/:proj/route-metrics/` sums a 60 s summary into the hourly table.
+pub async fn post_route_metrics(
+    State(state): State<Arc<AppState>>,
+    Path((org, proj)): Path<(String, String)>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    let ctx = match authenticate_api_tenant(&state, &headers, &ext, &method, Some(&org)).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_scope(&ctx, "event:write") {
+        return *r;
+    }
+    let parsed: crate::domain::routes::RouteMetricsBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(&format!("Invalid JSON body: {e}")),
+    };
+    let window_start = parsed.window_start_ms;
+    let window_end = parsed.window_end_ms;
+    let body_sha = sha256_hex(&body);
+    let (_hour_ts, rows) = match crate::domain::routes::validate_metrics(parsed, now_ms()) {
+        Ok(v) => v,
+        Err(e) => return bad_request(&e),
+    };
+    match state
+        .storage
+        .ingest_route_metrics(&ctx, &proj, window_start, window_end, &body_sha, rows)
+        .await
+    {
+        Ok(Some(o)) if o.duplicate => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": 0, "unmatched": 0, "duplicate": true })),
+        )
+            .into_response(),
+        Ok(Some(o)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": o.accepted, "unmatched": o.unmatched })),
+        )
+            .into_response(),
+        Ok(None) => project_not_found(),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// `GET /api/0/organizations/:org/routes/?project=<slug>&statsPeriod=24h|7d|30d`.
+pub async fn list_route_stats(
+    State(state): State<Arc<AppState>>,
+    Path(org): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    method: Method,
+) -> Response {
+    let ctx = match authenticate_api_tenant(&state, &headers, &ext, &method, Some(&org)).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_scope(&ctx, "event:read") {
+        return *r;
+    }
+    let Some(project) = query
+        .get("project")
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+    else {
+        return bad_request("Query parameter 'project' is required");
+    };
+    let since = match query.get("statsPeriod").map(|p| p.trim()) {
+        None | Some("") | Some("24h") => now_ms() - 86_400_000,
+        Some("7d") => now_ms() - 7 * 86_400_000,
+        Some("30d") => now_ms() - 30 * 86_400_000,
+        Some(_) => return bad_request("statsPeriod must be one of 24h, 7d, 30d"),
+    };
+    match state.storage.route_stats_raw(&ctx, project, since).await {
+        Ok(Some(raw)) => {
+            let list = crate::domain::routes::build_route_stats(raw);
+            json_response_maybe_gzip(&headers, &list)
+        }
+        Ok(None) => project_not_found(),
+        Err(e) => internal_error(e),
     }
 }
 

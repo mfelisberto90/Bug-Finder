@@ -33,12 +33,15 @@ import {
   type SelfProbeResult,
   type ShieldPolicy,
   type ShieldSummary,
+  type RouteStat,
   type TransactionSummary,
   type UptimeMonitor,
   type UserInfo
 } from "./api";
 
-type TabId = "issues" | "logs" | "perf" | "uptime" | "projects" | "shield" | "selfcheck";
+type TabId = "issues" | "logs" | "perf" | "routes" | "uptime" | "projects" | "shield" | "selfcheck";
+type RouteSortKey = "method" | "path" | "zone" | "count" | "c4xx" | "c5xx" | "rate" | "p50" | "p95" | "issues";
+type RoutePeriod = "24h" | "7d" | "30d";
 type ShieldSubTab = "anti-rea" | "mfa" | "audit";
 type MountedMode = "none" | "loading" | "setup" | "login" | "mfa" | "invite" | "dashboard";
 
@@ -74,6 +77,9 @@ interface AppStateModel {
   issues: IssueSummary[];
   issueFilterStatus: string;
   issueSearch: string;
+  issueCulpritPrefix: string;
+  issueRouteLabel: string;
+  issueProjectId: number | null;
   issueSort: "date" | "freq" | "new";
   issueTotalHits: number;
   selectedIssue: IssueSummary | null;
@@ -85,6 +91,15 @@ interface AppStateModel {
   liveTailOn: boolean;
   liveEntries: LogEventItem[];
   transactions: TransactionSummary[];
+  routes: RouteStat[];
+  routeProject: string;
+  routePeriod: RoutePeriod;
+  routeZone: string;
+  routeOnlyErrors: boolean;
+  routeOnlyNoTest: boolean;
+  routeSortKey: RouteSortKey;
+  routeSortDir: "asc" | "desc";
+  routesLoaded: boolean;
   releases: ReleaseHealth[];
   monitors: UptimeMonitor[];
   alerts: AlertRule[];
@@ -152,6 +167,9 @@ const state: AppStateModel = {
   issues: [],
   issueFilterStatus: "unresolved",
   issueSearch: "",
+  issueCulpritPrefix: "",
+  issueRouteLabel: "",
+  issueProjectId: null,
   issueSort: "date",
   issueTotalHits: 0,
   selectedIssue: null,
@@ -163,6 +181,15 @@ const state: AppStateModel = {
   liveTailOn: false,
   liveEntries: [],
   transactions: [],
+  routes: [],
+  routeProject: "",
+  routePeriod: "24h",
+  routeZone: "",
+  routeOnlyErrors: false,
+  routeOnlyNoTest: false,
+  routeSortKey: "c5xx",
+  routeSortDir: "desc",
+  routesLoaded: false,
   releases: [],
   monitors: [],
   alerts: [],
@@ -600,6 +627,9 @@ function purgeSensitiveClientState(keepSessionOrg = false): void {
   stopConnectSse();
   state.projects = [];
   state.issues = [];
+  state.issueCulpritPrefix = "";
+  state.issueRouteLabel = "";
+  state.issueProjectId = null;
   state.issueTotalHits = 0;
   state.selectedIssue = null;
   state.selectedIssueEvent = null;
@@ -607,6 +637,9 @@ function purgeSensitiveClientState(keepSessionOrg = false): void {
   state.liveEntries = [];
   state.logsHasMore = false;
   state.transactions = [];
+  state.routes = [];
+  state.routeProject = "";
+  state.routesLoaded = false;
   state.releases = [];
   state.monitors = [];
   state.alerts = [];
@@ -718,6 +751,10 @@ async function fetchIssuesPage(append: boolean): Promise<void> {
     limit: String(ISSUES_PAGE_SIZE),
     offset: String(offset)
   });
+  if (state.issueCulpritPrefix) {
+    params.set("culprit_prefix", state.issueCulpritPrefix);
+    if (state.issueProjectId !== null) params.set("project", String(state.issueProjectId));
+  }
   const res = await apiFetch<IssueSummary[]>(
     `/api/0/organizations/${encodeURIComponent(state.orgSlug)}/issues/?${params.toString()}`
   );
@@ -758,6 +795,29 @@ async function fetchLogsPage(append: boolean): Promise<void> {
   }
 }
 
+let routesFetchSeq = 0;
+
+async function fetchRoutes(): Promise<void> {
+  const seq = ++routesFetchSeq;
+  if (!state.projects.some((p) => p.slug === state.routeProject)) {
+    state.routeProject = state.projects[0]?.slug || "";
+  }
+  if (!state.routeProject) {
+    state.routes = [];
+    state.routesLoaded = true;
+    return;
+  }
+  const params = new URLSearchParams({ project: state.routeProject, statsPeriod: state.routePeriod });
+  const res = await apiFetch<RouteStat[]>(
+    `/api/0/organizations/${encodeURIComponent(state.orgSlug)}/routes/?${params.toString()}`
+  );
+  // A newer request started while this one was in flight: drop the stale answer.
+  if (seq !== routesFetchSeq) return;
+  state.routes = res.ok && res.data ? res.data : [];
+  state.routesLoaded = true;
+  if (!res.ok) showToast(res.error || "Failed loading routes");
+}
+
 async function loadCurrentTabData(): Promise<void> {
   if (!state.orgSlug) return;
   const [projRes] = await Promise.all([
@@ -779,6 +839,8 @@ async function loadCurrentTabData(): Promise<void> {
     ]);
     if (txRes.ok && txRes.data) state.transactions = txRes.data;
     if (relRes.ok && relRes.data) state.releases = relRes.data;
+  } else if (state.tab === "routes") {
+    await fetchRoutes();
   } else if (state.tab === "uptime") {
     const [monRes, alRes] = await Promise.all([
       apiFetch<UptimeMonitor[]>(`/api/0/organizations/${encodeURIComponent(state.orgSlug)}/monitors/`),
@@ -1188,6 +1250,12 @@ function renderIssuesTab(): string {
       <button type="button" id="btn-open-issue-filters">Filters (${esc(state.issueFilterStatus || "all")})</button>
     </div>
 
+    ${
+      state.issueCulpritPrefix
+        ? `<div class="toolbar"><span class="mono">Route filter: ${esc(state.issueRouteLabel)}</span><button type="button" id="btn-clear-route-filter">Clear route filter</button></div>`
+        : ""
+    }
+
     ${renderDataTable("issues-cap", "Issues table", ["Issue", "Level", "Status", "Events", "Users", "Last Seen"], rowsHtml)}
 
     <div class="pager-row">
@@ -1285,6 +1353,152 @@ function renderPerfTab(): string {
         ${renderDataTable("rel-cap", "Releases", ["Release", "Crash-Free %", "Healthy", "Crashed", "New Issues"], relRows)}
       </section>
     </div>`;
+}
+
+function routeSortValue(r: RouteStat, key: RouteSortKey): number | string {
+  switch (key) {
+    case "method":
+      return r.method;
+    case "path":
+      return r.path;
+    case "zone":
+      return r.zone;
+    case "count":
+      return r.count;
+    case "c4xx":
+      return r.c4xx;
+    case "c5xx":
+      return r.c5xx;
+    case "rate":
+      return r.error_rate_5xx;
+    case "p50":
+      return r.p50_ms ?? -1;
+    case "p95":
+      return r.p95_ms ?? -1;
+    case "issues":
+      return r.open_issues;
+  }
+}
+
+function visibleRoutes(): RouteStat[] {
+  const dir = state.routeSortDir === "asc" ? 1 : -1;
+  const key = state.routeSortKey;
+  return state.routes
+    .filter((r) => !state.routeZone || r.zone === state.routeZone)
+    .filter((r) => !state.routeOnlyErrors || r.c5xx > 0 || r.c4xx > 0 || r.open_issues > 0)
+    .filter((r) => !state.routeOnlyNoTest || r.no_test)
+    .slice()
+    .sort((a, b) => {
+      const va = routeSortValue(a, key);
+      const vb = routeSortValue(b, key);
+      if (va < vb) return -1 * dir;
+      if (va > vb) return 1 * dir;
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    });
+}
+
+function routeSortHeader(key: RouteSortKey, label: string): string {
+  const active = state.routeSortKey === key;
+  const aria = active ? (state.routeSortDir === "asc" ? "ascending" : "descending") : "none";
+  const arrow = active ? (state.routeSortDir === "asc" ? " ▲" : " ▼") : "";
+  return `<th scope="col" aria-sort="${aria}"><button type="button" class="row-trigger" data-route-sort="${key}">${esc(label)}${arrow}</button></th>`;
+}
+
+function renderRoutesTab(): string {
+  const zones = Array.from(new Set(state.routes.map((r) => r.zone).filter((z) => z))).sort();
+  const rows = visibleRoutes();
+  // KPIs describe the inventory only; the synthetic "* UNMATCHED" row is excluded.
+  const inventoryRoutes = state.routes.filter((r) => r.method !== "*");
+  const totalCount = inventoryRoutes.reduce((a, r) => a + r.count, 0);
+  const total5xx = inventoryRoutes.reduce((a, r) => a + r.c5xx, 0);
+  const noTestCount = inventoryRoutes.filter((r) => r.no_test).length;
+  const projectOptions = state.projects
+    .map(
+      (p) =>
+        `<option value="${esc(p.slug)}" ${p.slug === state.routeProject ? "selected" : ""}>${esc(p.name)}</option>`
+    )
+    .join("");
+  const zoneOptions = [`<option value="">All zones</option>`]
+    .concat(
+      zones.map((z) => `<option value="${esc(z)}" ${z === state.routeZone ? "selected" : ""}>${esc(z)}</option>`)
+    )
+    .join("");
+  const periodOptions = (["24h", "7d", "30d"] as RoutePeriod[])
+    .map((p) => `<option value="${p}" ${p === state.routePeriod ? "selected" : ""}>Last ${p}</option>`)
+    .join("");
+
+  const fmtMs = (v: number | null, over = false) => (v === null ? "-" : `${over ? "&gt;" : ""}${v} ms`);
+  const bodyRows = rows.length
+    ? rows
+        .map((r) => {
+          const pct = r.count > 0 ? `${(r.error_rate_5xx * 100).toFixed(2)}%` : "-";
+          const issueCell =
+            r.open_issues > 0
+              ? `<button type="button" class="row-trigger" data-route-issues="${esc(`${r.method} ${r.path}`)}" aria-label="Show ${r.open_issues} open issues for ${esc(r.method)} ${esc(r.path)}">${r.open_issues}</button>`
+              : "0";
+          return `
+          <tr>
+            <td data-label="Method" class="mono">${esc(r.method)}</td>
+            <th scope="row" class="mono">${esc(r.path)}</th>
+            <td data-label="Zone">${esc(r.zone || "-")}${
+              r.no_test ? ` <span class="badge badge-warn">no test</span>` : ""
+            }</td>
+            <td data-label="Requests" class="tabular">${r.count}</td>
+            <td data-label="4xx" class="tabular">${r.c4xx}</td>
+            <td data-label="5xx" class="tabular">${r.c5xx}</td>
+            <td data-label="% 5xx" class="tabular">${pct}</td>
+            <td data-label="p50" class="tabular">${fmtMs(r.p50_ms, r.p50_over)}</td>
+            <td data-label="p95" class="tabular">${fmtMs(r.p95_ms, r.p95_over)}</td>
+            <td data-label="Open issues" class="tabular">${issueCell}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="10">${
+        state.routesLoaded
+          ? state.routes.length
+            ? "No routes match the current filters."
+            : "No route inventory for this project yet. Push it with PUT /api/0/projects/&lt;org&gt;/&lt;project&gt;/routes/."
+          : "Loading routes..."
+      }</td></tr>`;
+
+  const thead = [
+    routeSortHeader("method", "Method"),
+    routeSortHeader("path", "Route"),
+    routeSortHeader("zone", "Zone"),
+    routeSortHeader("count", "Requests"),
+    routeSortHeader("c4xx", "4xx"),
+    routeSortHeader("c5xx", "5xx"),
+    routeSortHeader("rate", "% 5xx"),
+    routeSortHeader("p50", "p50"),
+    routeSortHeader("p95", "p95"),
+    routeSortHeader("issues", "Open issues")
+  ].join("");
+
+  return `
+    <div class="page-header">
+      <h1 class="page-title">Routes</h1>
+      <div class="cta-dock">
+        <button type="button" id="btn-refresh-routes" data-primary-cta="true">Refresh Routes</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="card"><div class="kpi-label">Routes in inventory</div><div class="kpi-value tabular">${inventoryRoutes.length}</div></div>
+      <div class="card"><div class="kpi-label">Requests</div><div class="kpi-value tabular">${totalCount}</div></div>
+      <div class="card"><div class="kpi-label">5xx responses</div><div class="kpi-value tabular">${total5xx}</div></div>
+      <div class="card"><div class="kpi-label">Without tests</div><div class="kpi-value tabular">${noTestCount}</div></div>
+    </div>
+
+    <div class="toolbar">
+      <select id="route-project-select" name="route_project" aria-label="Project">${projectOptions}</select>
+      <select id="route-period-select" name="route_period" aria-label="Period">${periodOptions}</select>
+      <select id="route-zone-select" name="route_zone" aria-label="Zone">${zoneOptions}</select>
+      <label class="row-gap"><input type="checkbox" id="route-only-errors" name="route_only_errors" ${state.routeOnlyErrors ? "checked" : ""}> Only with errors</label>
+      <label class="row-gap"><input type="checkbox" id="route-only-notest" name="route_only_notest" ${state.routeOnlyNoTest ? "checked" : ""}> Only without tests</label>
+    </div>
+
+    <div tabindex="0" role="region" aria-labelledby="routes-cap" class="table-wrapper"><table class="data-table"><caption id="routes-cap" class="hp-field">Routes table</caption><thead><tr>${thead}</tr></thead><tbody>${bodyRows}</tbody></table></div>
+    <div class="pager-row"><span class="mono">Showing ${rows.length} of ${state.routes.length} routes</span></div>`;
 }
 
 function renderUptimeTab(): string {
@@ -2141,6 +2355,7 @@ function mountDashboardShell(shellRoot: HTMLElement, dialogsRoot: HTMLElement): 
           <button type="button" class="nav-link" data-tab="issues">Issues</button>
           <button type="button" class="nav-link" data-tab="logs">Logs &amp; Tail</button>
           <button type="button" class="nav-link" data-tab="perf">Performance</button>
+          <button type="button" class="nav-link" data-tab="routes">Routes</button>
           <button type="button" class="nav-link" data-tab="uptime">Uptime &amp; Alerts</button>
           <button type="button" class="nav-link" data-tab="projects">Projects &amp; SDK</button>
           <button type="button" class="nav-link" data-tab="shield">Security Shield</button>
@@ -2256,6 +2471,7 @@ function mountDashboardShell(shellRoot: HTMLElement, dialogsRoot: HTMLElement): 
         <button type="button" data-cmdk-tab="issues">Go to Issues Inbox</button>
         <button type="button" data-cmdk-tab="logs">Go to Structured Logs &amp; Live Tail</button>
         <button type="button" data-cmdk-tab="perf">Go to Performance &amp; Release Health</button>
+        <button type="button" data-cmdk-tab="routes">Go to Route Inventory &amp; Metrics</button>
         <button type="button" data-cmdk-tab="uptime">Go to Uptime Monitors &amp; Alerts</button>
         <button type="button" data-cmdk-tab="projects">Go to Projects, DSN &amp; SDK Snippets</button>
         <button type="button" data-cmdk-tab="shield">Go to Anti-REA Security Shield &amp; Mini-IDS</button>
@@ -2331,6 +2547,7 @@ function renderMainPane(): void {
   if (state.tab === "issues") bodyHtml = renderIssuesTab();
   else if (state.tab === "logs") bodyHtml = renderLogsTab();
   else if (state.tab === "perf") bodyHtml = renderPerfTab();
+  else if (state.tab === "routes") bodyHtml = renderRoutesTab();
   else if (state.tab === "uptime") bodyHtml = renderUptimeTab();
   else if (state.tab === "shield") bodyHtml = renderShieldTab();
   else if (state.tab === "selfcheck") bodyHtml = renderSelfCheckTab();
@@ -3371,6 +3588,28 @@ function bindMainPaneDelegation(mainPane: HTMLElement): void {
     const btn = t.closest<HTMLButtonElement>("button");
     if (!btn) return;
 
+    if (btn.dataset.routeSort) {
+      const key = btn.dataset.routeSort as RouteSortKey;
+      if (state.routeSortKey === key) {
+        state.routeSortDir = state.routeSortDir === "asc" ? "desc" : "asc";
+      } else {
+        state.routeSortKey = key;
+        state.routeSortDir = key === "method" || key === "path" || key === "zone" ? "asc" : "desc";
+      }
+      renderMainPane();
+      document.querySelector<HTMLButtonElement>(`[data-route-sort="${key}"]`)?.focus();
+      return;
+    }
+    if (btn.dataset.routeIssues) {
+      // Exact route culprit prefix "<METHOD> <path> (" scoped to the selected project.
+      state.issueSearch = "";
+      state.issueRouteLabel = btn.dataset.routeIssues;
+      state.issueCulpritPrefix = `${btn.dataset.routeIssues} (`;
+      state.issueProjectId = state.projects.find((pr) => pr.slug === state.routeProject)?.id ?? null;
+      state.issueFilterStatus = "unresolved";
+      await switchTab("issues");
+      return;
+    }
     if (btn.dataset.openIssue) {
       const id = Number(btn.dataset.openIssue);
       state.selectedIssue = state.issues.find((i) => i.id === id) || null;
@@ -3545,6 +3784,17 @@ function bindMainPaneDelegation(mainPane: HTMLElement): void {
         await fetchLogsPage(true);
         renderMainPane();
         break;
+      case "btn-clear-route-filter":
+        state.issueCulpritPrefix = "";
+        state.issueRouteLabel = "";
+        state.issueProjectId = null;
+        await fetchIssuesPage(false);
+        renderMainPane();
+        break;
+      case "btn-refresh-routes":
+        await fetchRoutes();
+        renderMainPane();
+        break;
       case "btn-refresh-perf":
         await loadCurrentTabData();
         renderMainPane();
@@ -3676,7 +3926,30 @@ function bindMainPaneDelegation(mainPane: HTMLElement): void {
   mainPane.addEventListener("change", async (e) => {
     const el = e.target as HTMLSelectElement | null;
     if (!el) return;
-    if (el.id === "issue-sort-select") {
+    if (el.id === "route-project-select") {
+      state.routeProject = el.value;
+      state.routeZone = "";
+      await fetchRoutes();
+      renderMainPane();
+      document.getElementById("route-project-select")?.focus();
+    } else if (el.id === "route-period-select") {
+      state.routePeriod = (["24h", "7d", "30d"].includes(el.value) ? el.value : "24h") as RoutePeriod;
+      await fetchRoutes();
+      renderMainPane();
+      document.getElementById("route-period-select")?.focus();
+    } else if (el.id === "route-zone-select") {
+      state.routeZone = el.value;
+      renderMainPane();
+      document.getElementById("route-zone-select")?.focus();
+    } else if (el.id === "route-only-errors") {
+      state.routeOnlyErrors = (e.target as HTMLInputElement).checked;
+      renderMainPane();
+      document.getElementById("route-only-errors")?.focus();
+    } else if (el.id === "route-only-notest") {
+      state.routeOnlyNoTest = (e.target as HTMLInputElement).checked;
+      renderMainPane();
+      document.getElementById("route-only-notest")?.focus();
+    } else if (el.id === "issue-sort-select") {
       state.issueSort = (el.value as "date" | "freq" | "new") || "date";
       await fetchIssuesPage(false);
       renderMainPane();

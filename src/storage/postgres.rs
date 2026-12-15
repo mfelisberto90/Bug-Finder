@@ -1,6 +1,9 @@
 use crate::alerts::dispatcher::AlertDispatchJob;
 use crate::domain::fingerprint::{extract_issue_metadata, should_reopen_on_regression};
 use crate::domain::models::*;
+use crate::domain::routes::{
+    RouteIngestOutcome, RouteInventoryRowIn, RouteMetricRow, RouteRawData,
+};
 use crate::security::auth::{
     compute_audit_entry_hash, compute_lockout_seconds, sha256_hex, AuditEntryHashInput,
 };
@@ -1668,6 +1671,7 @@ impl StorageBackend for PostgresStorage {
                AND ($5::bigint IS NULL OR i.project_id = $5)
                AND ($6::bigint IS NULL OR i.last_seen >= $6)
                AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))
+               AND ($10::text IS NULL OR left(i.culprit, length($10)) = $10)
              ORDER BY {order} LIMIT $8 OFFSET $9"
         );
 
@@ -1681,6 +1685,7 @@ impl StorageBackend for PostgresStorage {
             .bind(q_text)
             .bind(limit)
             .bind(offset)
+            .bind(&p.culprit_prefix)
             .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1707,7 +1712,8 @@ impl StorageBackend for PostgresStorage {
                    AND ($4::text IS NULL OR i.last_release = $4 OR i.first_release = $4)
                    AND ($5::bigint IS NULL OR i.project_id = $5)
                    AND ($6::bigint IS NULL OR i.last_seen >= $6)
-                   AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))",
+                   AND ($7::text IS NULL OR i.search_vec @@ plainto_tsquery('english', $7))
+                   AND ($8::text IS NULL OR left(i.culprit, length($8)) = $8)",
             )
             .bind(&p.status)
             .bind(&p.level)
@@ -1716,6 +1722,7 @@ impl StorageBackend for PostgresStorage {
             .bind(p.project_id)
             .bind(p.since_ms)
             .bind(q_text)
+            .bind(&p.culprit_prefix)
             .fetch_one(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1971,16 +1978,363 @@ impl StorageBackend for PostgresStorage {
         since_ms: i64,
     ) -> Result<Vec<TransactionSummaryDto>, String> {
         let mut tx = self.begin_tenant(ctx.organization_id).await?;
-        let rows: Vec<(String, String, f64, i64)> = sqlx::query_as(
-            "SELECT name, op, duration_ms, timestamp_ms
-             FROM transaction_events WHERE timestamp_ms >= $1 ORDER BY timestamp_ms DESC LIMIT 2000",
+        // Bounded input: newest MAX_TRANSACTION_SAMPLE rows of the window, then top names only.
+        let agg: Vec<(String, String, i64, i64, f64, i64)> = sqlx::query_as(
+            "WITH s AS (
+                SELECT name, op, status, duration_ms, timestamp_ms
+                FROM transaction_events WHERE timestamp_ms >= $1
+                ORDER BY timestamp_ms DESC LIMIT $3
+             )
+             SELECT name, MAX(op), COUNT(*)::bigint,
+                    COALESCE(SUM(CASE WHEN status NOT IN ('ok', 'cancelled', 'unknown', '') THEN 1 ELSE 0 END), 0)::bigint,
+                    COALESCE(AVG(LEAST(GREATEST(duration_ms, 0.0), 86400000.0)), 0)::float8,
+                    MAX(timestamp_ms)
+             FROM s
+             GROUP BY name
+             ORDER BY COUNT(*) DESC, name ASC
+             LIMIT $2",
         )
+        .bind(since_ms)
+        .bind(MAX_TRANSACTION_NAMES)
+        .bind(MAX_TRANSACTION_SAMPLE)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let pct: Vec<(String, Option<f64>, Option<f64>)> = if agg.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "WITH s AS (
+                    SELECT name, duration_ms, timestamp_ms
+                    FROM transaction_events WHERE timestamp_ms >= $1
+                    ORDER BY timestamp_ms DESC LIMIT $3
+                 ),
+                 top AS (SELECT name FROM s GROUP BY name ORDER BY COUNT(*) DESC, name ASC LIMIT $2),
+                 r AS (
+                    SELECT s.name AS name,
+                           LEAST(GREATEST(s.duration_ms, 0.0), 86400000.0)::float8 AS d,
+                           ROW_NUMBER() OVER (PARTITION BY s.name ORDER BY s.duration_ms) AS rn,
+                           COUNT(*) OVER (PARTITION BY s.name) AS n
+                    FROM s JOIN top ON top.name = s.name
+                 )
+                 SELECT name,
+                        MAX(CASE WHEN rn = n / 2 + 1 THEN d END),
+                        MAX(CASE WHEN rn = LEAST((n * 95) / 100, n - 1) + 1 THEN d END)
+                 FROM r
+                 WHERE rn = n / 2 + 1 OR rn = LEAST((n * 95) / 100, n - 1) + 1
+                 GROUP BY name",
+            )
+            .bind(since_ms)
+            .bind(MAX_TRANSACTION_NAMES)
+            .bind(MAX_TRANSACTION_SAMPLE)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?
+        };
+        tx.commit().await.map_err(map_pg_err)?;
+        let pmap: HashMap<String, (f64, f64)> = pct
+            .into_iter()
+            .map(|(n, a, b)| (n, (a.unwrap_or(0.0), b.unwrap_or(0.0))))
+            .collect();
+        let rows = agg
+            .into_iter()
+            .map(|(name, op, count, error_count, avg_ms, last_seen_ms)| {
+                let (p50_ms, p95_ms) = pmap.get(&name).copied().unwrap_or((0.0, 0.0));
+                TransactionAggRow {
+                    name,
+                    op,
+                    count,
+                    error_count,
+                    avg_ms,
+                    last_seen_ms,
+                    p50_ms,
+                    p95_ms,
+                }
+            })
+            .collect();
+        Ok(transaction_summaries_from_agg(rows))
+    }
+
+    async fn replace_route_inventory(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        rows: &[RouteInventoryRowIn],
+    ) -> Result<Option<(usize, usize)>, String> {
+        let org_id = ctx.organization_id;
+        let mut tx = self.begin_tenant(org_id).await?;
+        let pid: Option<i64> =
+            // FOR NO KEY UPDATE serialises concurrent replacements of the same project inventory
+            // without blocking FK key-share locks taken by metric ingestion.
+            sqlx::query_scalar(
+                "SELECT id FROM projects WHERE organization_id = $1 AND slug = $2 FOR NO KEY UPDATE",
+            )
+                .bind(org_id)
+                .bind(project_slug)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let Some(pid) = pid else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        let existing: Vec<(String, String)> =
+            sqlx::query_as("SELECT method, path FROM route_inventory WHERE project_id = $1")
+                .bind(pid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let mut stale: std::collections::HashSet<(String, String)> = existing.into_iter().collect();
+        for r in rows {
+            sqlx::query(
+                "INSERT INTO route_inventory (organization_id, project_id, method, path, zone, no_test, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (project_id, method, path) DO UPDATE SET
+                    zone = EXCLUDED.zone, no_test = EXCLUDED.no_test, updated_at = EXCLUDED.updated_at",
+            )
+            .bind(org_id)
+            .bind(pid)
+            .bind(&r.method)
+            .bind(&r.path)
+            .bind(&r.zone)
+            .bind(r.no_test)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            stale.remove(&(r.method.clone(), r.path.clone()));
+        }
+        let removed = stale.len();
+        for (m, p) in &stale {
+            sqlx::query(
+                "DELETE FROM route_inventory WHERE project_id = $1 AND method = $2 AND path = $3",
+            )
+            .bind(pid)
+            .bind(m)
+            .bind(p)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(Some((rows.len(), removed)))
+    }
+
+    async fn ingest_route_metrics(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        body_sha256: &str,
+        rows: Vec<RouteMetricRow>,
+    ) -> Result<Option<RouteIngestOutcome>, String> {
+        let hour_ts_ms =
+            window_start_ms - window_start_ms.rem_euclid(crate::domain::routes::HOUR_MS);
+        let org_id = ctx.organization_id;
+        let mut tx = self.begin_tenant(org_id).await?;
+        let pid: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE organization_id = $1 AND slug = $2")
+                .bind(org_id)
+                .bind(project_slug)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let Some(pid) = pid else {
+            return Ok(None);
+        };
+        let fresh = sqlx::query(
+            "INSERT INTO route_metrics_dedupe
+                (organization_id, project_id, window_start_ms, window_end_ms, body_sha256, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(org_id)
+        .bind(pid)
+        .bind(window_start_ms)
+        .bind(window_end_ms)
+        .bind(body_sha256)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?
+        .rows_affected();
+        if fresh == 0 {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(Some(RouteIngestOutcome {
+                accepted: 0,
+                unmatched: 0,
+                duplicate: true,
+            }));
+        }
+        let inv: Vec<(String, String)> =
+            sqlx::query_as("SELECT method, path FROM route_inventory WHERE project_id = $1")
+                .bind(pid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let inventory: std::collections::HashSet<(String, String)> = inv.into_iter().collect();
+        let accepted = rows.len();
+        let (merged, unmatched) = crate::domain::routes::merge_against_inventory(rows, &inventory);
+        for r in &merged {
+            if r.count == 0 && r.dropped == 0 {
+                continue;
+            }
+            let seen = if r.count > 0 { window_end_ms } else { 0 };
+            sqlx::query(
+                "INSERT INTO route_metrics_hourly (organization_id, project_id, method, path, hour_ts,
+                    count, c2xx, c4xx, c5xx, dropped,
+                    b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, last_seen_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                 ON CONFLICT (project_id, method, path, hour_ts) DO UPDATE SET
+                    count = route_metrics_hourly.count + EXCLUDED.count,
+                    c2xx = route_metrics_hourly.c2xx + EXCLUDED.c2xx,
+                    c4xx = route_metrics_hourly.c4xx + EXCLUDED.c4xx,
+                    c5xx = route_metrics_hourly.c5xx + EXCLUDED.c5xx,
+                    dropped = route_metrics_hourly.dropped + EXCLUDED.dropped,
+                    b0 = route_metrics_hourly.b0 + EXCLUDED.b0,
+                    b1 = route_metrics_hourly.b1 + EXCLUDED.b1,
+                    b2 = route_metrics_hourly.b2 + EXCLUDED.b2,
+                    b3 = route_metrics_hourly.b3 + EXCLUDED.b3,
+                    b4 = route_metrics_hourly.b4 + EXCLUDED.b4,
+                    b5 = route_metrics_hourly.b5 + EXCLUDED.b5,
+                    b6 = route_metrics_hourly.b6 + EXCLUDED.b6,
+                    b7 = route_metrics_hourly.b7 + EXCLUDED.b7,
+                    b8 = route_metrics_hourly.b8 + EXCLUDED.b8,
+                    b9 = route_metrics_hourly.b9 + EXCLUDED.b9,
+                    b10 = route_metrics_hourly.b10 + EXCLUDED.b10,
+                    b11 = route_metrics_hourly.b11 + EXCLUDED.b11,
+                    last_seen_ms = GREATEST(route_metrics_hourly.last_seen_ms, EXCLUDED.last_seen_ms)",
+            )
+            .bind(org_id)
+            .bind(pid)
+            .bind(&r.method)
+            .bind(&r.path)
+            .bind(hour_ts_ms)
+            .bind(r.count)
+            .bind(r.c2xx)
+            .bind(r.c4xx)
+            .bind(r.c5xx)
+            .bind(r.dropped)
+            .bind(r.buckets[0])
+            .bind(r.buckets[1])
+            .bind(r.buckets[2])
+            .bind(r.buckets[3])
+            .bind(r.buckets[4])
+            .bind(r.buckets[5])
+            .bind(r.buckets[6])
+            .bind(r.buckets[7])
+            .bind(r.buckets[8])
+            .bind(r.buckets[9])
+            .bind(r.buckets[10])
+            .bind(r.buckets[11])
+            .bind(seen)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(Some(RouteIngestOutcome {
+            accepted,
+            unmatched,
+            duplicate: false,
+        }))
+    }
+
+    async fn route_stats_raw(
+        &self,
+        ctx: &TenantCtx,
+        project_slug: &str,
+        since_ms: i64,
+    ) -> Result<Option<RouteRawData>, String> {
+        use crate::domain::routes::{RouteAgg, RouteInventoryRow, RouteIssueAgg};
+        let org_id = ctx.organization_id;
+        let mut tx = self.begin_tenant(org_id).await?;
+        let pid: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE organization_id = $1 AND slug = $2")
+                .bind(org_id)
+                .bind(project_slug)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let Some(pid) = pid else {
+            return Ok(None);
+        };
+        let mut raw = RouteRawData::default();
+        let inv: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT method, path, zone, no_test FROM route_inventory WHERE project_id = $1",
+        )
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        for (method, path, zone, no_test) in inv {
+            raw.inventory.push(RouteInventoryRow {
+                method,
+                path,
+                zone,
+                no_test,
+            });
+        }
+        let metric_rows = sqlx::query(
+            "SELECT method, path,
+                    SUM(count)::bigint AS count, SUM(c2xx)::bigint AS c2xx,
+                    SUM(c4xx)::bigint AS c4xx, SUM(c5xx)::bigint AS c5xx,
+                    SUM(b0)::bigint AS b0, SUM(b1)::bigint AS b1, SUM(b2)::bigint AS b2,
+                    SUM(b3)::bigint AS b3, SUM(b4)::bigint AS b4, SUM(b5)::bigint AS b5,
+                    SUM(b6)::bigint AS b6, SUM(b7)::bigint AS b7, SUM(b8)::bigint AS b8,
+                    SUM(b9)::bigint AS b9, SUM(b10)::bigint AS b10, SUM(b11)::bigint AS b11,
+                    MAX(last_seen_ms)::bigint AS last_seen_ms
+             FROM route_metrics_hourly
+             WHERE project_id = $1 AND hour_ts > $2 - 3600000
+             GROUP BY method, path",
+        )
+        .bind(pid)
         .bind(since_ms)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_pg_err)?;
+        for r in metric_rows {
+            let mut agg = RouteAgg {
+                count: r.get("count"),
+                c2xx: r.get("c2xx"),
+                c4xx: r.get("c4xx"),
+                c5xx: r.get("c5xx"),
+                last_seen_ms: r.get("last_seen_ms"),
+                ..Default::default()
+            };
+            for (i, slot) in agg.buckets.iter_mut().enumerate() {
+                *slot = r.get::<i64, _>(format!("b{i}").as_str());
+            }
+            raw.metrics.insert((r.get("method"), r.get("path")), agg);
+        }
+        // Restricted to inventory keys; newest issue per route wins `last_issue_id`.
+        let issue_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT k, COUNT(*)::bigint, (array_agg(id ORDER BY last_seen DESC, id DESC))[1]::bigint
+             FROM (
+                SELECT substr(culprit, 1, position(' (' in culprit) - 1) AS k, id, last_seen
+                FROM issues
+                WHERE project_id = $1 AND status = 'unresolved' AND position(' (' in culprit) > 0
+             ) x
+             WHERE (k IN (SELECT method || ' ' || path FROM route_inventory WHERE project_id = $1) OR k = '* UNMATCHED')
+             GROUP BY k",
+        )
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        for (k, n, last) in issue_rows {
+            raw.issues.insert(
+                k,
+                RouteIssueAgg {
+                    open_issues: n,
+                    last_issue_id: last,
+                },
+            );
+        }
         tx.commit().await.map_err(map_pg_err)?;
-        Ok(compute_transaction_summaries(rows))
+        Ok(Some(raw))
     }
 
     async fn get_trace_context(&self, ctx: &TenantCtx, trace_id: &str) -> Result<Value, String> {
@@ -3578,6 +3932,16 @@ impl StorageBackend for PostgresStorage {
                 .map_err(map_pg_err)?;
             sqlx::query("DELETE FROM security_events WHERE timestamp_ms < $1")
                 .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            sqlx::query("DELETE FROM route_metrics_hourly WHERE hour_ts < $1")
+                .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+            sqlx::query("DELETE FROM route_metrics_dedupe WHERE created_at < $1")
+                .bind(now - crate::domain::routes::DEDUPE_TTL_MS)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;

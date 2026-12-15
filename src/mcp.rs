@@ -195,6 +195,7 @@ pub async fn handle_mcp_request(
             let data = match name {
                 "list_issues" => {
                     let iq = IssueQueryParams {
+                        culprit_prefix: None,
                         status: args
                             .get("status")
                             .and_then(|v| v.as_str())
@@ -636,6 +637,7 @@ mod tests {
             .list_issues(
                 &ctx_a,
                 &IssueQueryParams {
+                    culprit_prefix: None,
                     status: None,
                     level: None,
                     environment: None,
