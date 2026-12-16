@@ -6244,3 +6244,43 @@ async fn transaction_summary_input_is_bounded_to_recent_sample_test() {
         "percentiles are computed for top names"
     );
 }
+
+/// A database created by an older release (users table without oidc_issuer/oidc_sub) must open:
+/// the schema file runs before the column upgrades, so it cannot index columns that the upgrades add.
+#[test]
+fn sqlite_opens_database_created_before_oidc_columns() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bugfinder.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 email TEXT NOT NULL UNIQUE,
+                 name TEXT NOT NULL DEFAULT '',
+                 password_hash TEXT NOT NULL,
+                 is_superuser INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+    SqliteStorage::open_with_key(&path, [7u8; 32]).expect("legacy database must open");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('users')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(cols.iter().any(|c| c == "oidc_issuer") && cols.iter().any(|c| c == "oidc_sub"));
+    let idx: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_users_oidc_sub'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx, 1);
+}

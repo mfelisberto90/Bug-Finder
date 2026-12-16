@@ -22,9 +22,8 @@ CREATE TABLE IF NOT EXISTS users (
     oidc_sub TEXT,
     created_at INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_sub
-    ON users(oidc_issuer, oidc_sub)
-    WHERE oidc_issuer IS NOT NULL AND oidc_sub IS NOT NULL;
+-- idx_users_oidc_sub is created in SqliteStorage::open_with_key after the column upgrades:
+-- a database created before oidc_issuer/oidc_sub existed has no such columns when this file runs.
 
 CREATE TABLE IF NOT EXISTS organization_members (
     organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
